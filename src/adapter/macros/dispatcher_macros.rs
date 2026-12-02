@@ -144,6 +144,15 @@ macro_rules! dispatch_adapter {
 				type A = crate::adapter::adapters::all_adapters::[<BedrockSigv4 Adapter>];
 				$body
 			}
+			crate::adapter::AdapterKind::BedrockAnthropicApi => {
+				type A = crate::adapter::adapters::all_adapters::[<BedrockAnthropicApi Adapter>];
+				$body
+			}
+			#[cfg(feature = "bedrock-sigv4")]
+			crate::adapter::AdapterKind::BedrockAnthropicSigv4 => {
+				type A = crate::adapter::adapters::all_adapters::[<BedrockAnthropicSigv4 Adapter>];
+				$body
+			}
 			crate::adapter::AdapterKind::OpenRouter => {
 				type A = crate::adapter::adapters::all_adapters::[<OpenRouter Adapter>];
 				$body

@@ -302,6 +302,70 @@ fn test_morse_dispatch_preserves_model_and_uses_morse_endpoint() -> Result<()> {
 	Ok(())
 }
 
+// region:    --- Bedrock Anthropic
+
+#[test]
+fn test_bedrock_anthropic_api_dispatch_uses_invoke_model() -> Result<()> {
+	// -- Setup & Fixtures
+	let namespaced = "bedrock_anthropic_api::us.anthropic.claude-opus-5-5";
+	let kind = AdapterKind::from_model(namespaced)?;
+	let target = ServiceTarget {
+		model: ModelIden::new(kind, namespaced),
+		auth: AuthData::from_single("test-token"),
+		endpoint: Endpoint::from_static("https://bedrock-runtime.us-west-2.amazonaws.com/"),
+	};
+
+	// -- Exec
+	let request = AdapterDispatcher::to_web_request_data(
+		target,
+		ServiceType::Chat,
+		ChatRequest::from_user("hello"),
+		ChatOptionsSet::default(),
+	)?;
+
+	// -- Check
+	assert_eq!(kind, AdapterKind::BedrockAnthropicApi);
+	assert_eq!(kind.default_key_env_name(), Some("BEDROCK_API_KEY"));
+	assert_eq!(
+		request.url,
+		"https://bedrock-runtime.us-west-2.amazonaws.com/model/us.anthropic.claude-opus-5-5/invoke"
+	);
+	assert_eq!(request.payload["anthropic_version"], "bedrock-2023-05-31");
+	assert!(request.payload.get("model").is_none());
+	assert!(
+		request
+			.headers
+			.iter()
+			.any(|(name, value)| name.eq_ignore_ascii_case("authorization") && value == "Bearer test-token")
+	);
+	Ok(())
+}
+
+#[cfg(feature = "bedrock-sigv4")]
+#[test]
+fn test_bedrock_anthropic_sigv4_dispatch_routes_and_builds_urls() -> Result<()> {
+	// -- Setup & Fixtures
+	let namespaced = "bedrock_anthropic_sigv4::us.anthropic.claude-opus-5-5";
+	let kind = AdapterKind::from_model(namespaced)?;
+	let model = ModelIden::new(kind, namespaced);
+	let endpoint = Endpoint::from_static("https://bedrock-runtime.us-west-2.amazonaws.com/");
+
+	// -- Exec
+	let url = AdapterDispatcher::get_service_url(&model, ServiceType::ChatStream, endpoint)?;
+
+	// -- Check
+	assert_eq!(kind, AdapterKind::BedrockAnthropicSigv4);
+	assert_eq!(kind.default_key_env_name(), None);
+	assert!(matches!(AdapterDispatcher::default_auth(kind), AuthData::None));
+	assert_eq!(
+		url,
+		"https://bedrock-runtime.us-west-2.amazonaws.com/model/us.anthropic.claude-opus-5-5/invoke-with-response-stream"
+	);
+	Ok(())
+}
+
+// endregion: --- Bedrock Anthropic
+
 // region:    --- DeepSeek
 
 #[test]

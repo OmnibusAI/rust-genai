@@ -19,6 +19,9 @@ pub use super::openai::OpenAIAdapter;
 pub use super::openai_resp::OpenAIRespAdapter;
 
 // -- Cloud Infra providers
+pub use super::bedrock::BedrockAnthropicApiAdapter;
+#[cfg(feature = "bedrock-sigv4")]
+pub use super::bedrock::BedrockAnthropicSigv4Adapter;
 pub use super::bedrock::BedrockApiAdapter;
 #[cfg(feature = "bedrock-sigv4")]
 pub use super::bedrock::BedrockSigv4Adapter;

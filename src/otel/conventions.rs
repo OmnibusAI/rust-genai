@@ -123,6 +123,9 @@ pub fn provider_name(adapter_kind: AdapterKind) -> &'static str {
 		AdapterKind::BedrockApi => "aws.bedrock",
 		#[cfg(feature = "bedrock-sigv4")]
 		AdapterKind::BedrockSigv4 => "aws.bedrock",
+		AdapterKind::BedrockAnthropicApi => "aws.bedrock",
+		#[cfg(feature = "bedrock-sigv4")]
+		AdapterKind::BedrockAnthropicSigv4 => "aws.bedrock",
 		AdapterKind::Groq => "groq",
 		AdapterKind::Cohere => "cohere",
 		AdapterKind::DeepSeek => "deepseek",
@@ -149,6 +152,12 @@ mod tests {
 		assert_eq!(provider_name(AdapterKind::Gemini), "gcp.gemini");
 		assert_eq!(provider_name(AdapterKind::Vertex), "gcp.vertex_ai");
 		assert_eq!(provider_name(AdapterKind::BedrockApi), "aws.bedrock");
+		assert_eq!(provider_name(AdapterKind::BedrockAnthropicApi), "aws.bedrock");
+		#[cfg(feature = "bedrock-sigv4")]
+		{
+			assert_eq!(provider_name(AdapterKind::BedrockSigv4), "aws.bedrock");
+			assert_eq!(provider_name(AdapterKind::BedrockAnthropicSigv4), "aws.bedrock");
+		}
 		assert_eq!(provider_name(AdapterKind::Groq), "groq");
 		assert_eq!(provider_name(AdapterKind::Cohere), "cohere");
 		assert_eq!(provider_name(AdapterKind::DeepSeek), "deepseek");

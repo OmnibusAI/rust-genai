@@ -32,7 +32,8 @@ pub struct RawFrame {
 	pub index: u32,
 
 	/// Provider event name when the transport has one:
-	/// SSE `event:` line, or the Bedrock event-stream `:event-type` header.
+	/// SSE `event:` line, the Bedrock Converse event-stream `:event-type` header, or the
+	/// Anthropic event `type` decoded from a Bedrock `InvokeModelWithResponseStream` chunk.
 	/// `None` for line-delimited JSON transports (Ollama, Cohere).
 	pub event: Option<String>,
 

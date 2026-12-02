@@ -116,6 +116,22 @@ pub enum AdapterKind {
 	#[cfg(feature = "bedrock-sigv4")]
 	BedrockSigv4,
 
+	/// Anthropic Messages on AWS Bedrock (`InvokeModel`), authenticated with a Bearer token from
+	/// `BEDROCK_API_KEY`, else `AWS_BEARER_TOKEN_BEDROCK`. Unlike `BedrockApi` (Converse), it sends
+	/// Anthropic's native Messages body, so prompt caching, thinking replay and `extra_body` work as
+	/// on Anthropic's API; betas go in `extra_body.anthropic_beta`. Anthropic models only.
+	/// Namespace: `bedrock_anthropic_api::us.anthropic.claude-opus-5-5`.
+	BedrockAnthropicApi,
+
+	/// Anthropic Messages on AWS Bedrock (`InvokeModel`), authenticated via SigV4 + the AWS
+	/// credential chain; `AuthData` carries an AWS profile name, as for `BedrockSigv4`. Unlike
+	/// `BedrockSigv4` (Converse), it sends Anthropic's native Messages body; betas go in
+	/// `extra_body.anthropic_beta`. Anthropic models only.
+	/// Namespace: `bedrock_anthropic_sigv4::us.anthropic.claude-opus-5-5`.
+	/// Requires the `bedrock-sigv4` Cargo feature.
+	#[cfg(feature = "bedrock-sigv4")]
+	BedrockAnthropicSigv4,
+
 	/// OpenRouter — OpenAI-compatible gateway for many providers (OpenAI, Anthropic, Google, etc.).
 	/// Namespace: `open_router::openai/gpt-4.1`, `open_router::anthropic/claude-sonnet-4-5`.
 	/// Uses `OPEN_ROUTER_API_KEY`.
@@ -192,50 +208,53 @@ pub enum AdapterKind {
 
 // The single source of truth for the string maps: one row per variant.
 adapter_kind_str_maps! {
-	OpenAI             => "OpenAI",             "openai",              adapters::all_adapters::OpenAIAdapter;
-	OpenAIResp         => "OpenAIResp",         "openai_resp",         adapters::all_adapters::OpenAIRespAdapter;
-	Gemini             => "Gemini",             "gemini",              adapters::all_adapters::GeminiAdapter;
-	GeminiIx           => "GeminiIx",           "gemini_ix",           adapters::all_adapters::GeminiIxAdapter;
-	Anthropic          => "Anthropic",          "anthropic",           adapters::all_adapters::AnthropicAdapter;
-	Fireworks          => "Fireworks",          "fireworks",           adapters::all_adapters::FireworksAdapter;
-	Together           => "Together",           "together",            adapters::all_adapters::TogetherAdapter;
-	Groq               => "Groq",               "groq",                adapters::all_adapters::GroqAdapter;
-	Aihubmix           => "Aihubmix",           "aihubmix",            adapters::all_adapters::AihubmixAdapter;
-	Kimi               => "Kimi",               "kimi",                adapters::all_adapters::KimiAdapter;
-	Mimo               => "Mimo",               "mimo",                adapters::all_adapters::MimoAdapter;
-	Moonshot           => "Moonshot",           "moonshot",            adapters::all_adapters::MoonshotAdapter;
-	Nebius             => "Nebius",             "nebius",              adapters::all_adapters::NebiusAdapter;
-	Xai                => "Xai",                "xai",                 adapters::all_adapters::XaiAdapter;
-	DeepSeek           => "DeepSeek",           "deepseek",            adapters::all_adapters::DeepSeekAdapter;
-	Mistral            => "Mistral",            "mistral",             adapters::all_adapters::MistralAdapter;
-	Zai                => "Zai",                "zai",                 adapters::all_adapters::ZaiAdapter;
-	BigModel           => "BigModel",           "bigmodel",            adapters::all_adapters::BigModelAdapter;
-	Aliyun             => "Aliyun",             "aliyun",              adapters::all_adapters::AliyunAdapter;
-	QwenCloud          => "QwenCloud",          "qwen_cloud",          adapters::all_adapters::QwenCloudAdapter;
-	Baidu              => "Baidu",              "baidu",               adapters::all_adapters::BaiduAdapter;
-	Cohere             => "Cohere",             "cohere",              adapters::all_adapters::CohereAdapter;
-	Ollama             => "Ollama",             "ollama",              adapters::all_adapters::OllamaAdapter;
-	OllamaCloud        => "OllamaCloud",        "ollama_cloud",        adapters::all_adapters::OllamaCloudAdapter;
-	Omlx               => "Omlx",               "omlx",                adapters::all_adapters::OmlxAdapter;
-	Vertex             => "Vertex",             "vertex",              adapters::all_adapters::VertexAdapter;
-	GithubCopilot      => "GithubCopilot",      "github_copilot",      adapters::all_adapters::GithubCopilotAdapter;
-	OpenCodeGo         => "OpenCodeGo",         "opencode_go",         adapters::all_adapters::OpenCodeGoAdapter;
-	BedrockApi         => "BedrockApi",         "bedrock_api",         adapters::all_adapters::BedrockApiAdapter;
-	OpenRouter         => "OpenRouter",         "open_router",         adapters::all_adapters::OpenRouterAdapter;
-	AtlasCloud         => "AtlasCloud",         "atlascloud",          adapters::all_adapters::AtlasCloudAdapter;
-	Requesty           => "Requesty",           "requesty",            adapters::all_adapters::RequestyAdapter;
-	ApiRoute           => "ApiRoute",           "api_route",           adapters::all_adapters::ApiRouteAdapter;
-	Heabsy             => "Heabsy",             "heabsy",              adapters::all_adapters::HeabsyAdapter;
-	Runcrate           => "Runcrate",           "runcrate",            adapters::all_adapters::RuncrateAdapter;
-	CloudGpu           => "CloudGpu",           "cloudgpu",            adapters::all_adapters::CloudGpuAdapter;
-	Cheapaimodel       => "Cheapaimodel",       "cheapaimodel",        adapters::all_adapters::CheapaimodelAdapter;
-	StandardCompute    => "StandardCompute",    "standardcompute",     adapters::all_adapters::StandardComputeAdapter;
-	UberLlm            => "UberLlm",            "uberllm",             adapters::all_adapters::UberLlmAdapter;
-	Llmtr              => "Llmtr",              "llmtr",               adapters::all_adapters::LlmtrAdapter;
-	Morse              => "Morse",              "morse",               adapters::all_adapters::MorseAdapter;
-	MiniMax            => "MiniMax",            "minimax",             adapters::all_adapters::MiniMaxAdapter;
+	OpenAI                => "OpenAI",                "openai",                  adapters::all_adapters::OpenAIAdapter;
+	OpenAIResp            => "OpenAIResp",            "openai_resp",             adapters::all_adapters::OpenAIRespAdapter;
+	Gemini                => "Gemini",                "gemini",                  adapters::all_adapters::GeminiAdapter;
+	GeminiIx              => "GeminiIx",              "gemini_ix",               adapters::all_adapters::GeminiIxAdapter;
+	Anthropic             => "Anthropic",             "anthropic",               adapters::all_adapters::AnthropicAdapter;
+	Fireworks             => "Fireworks",             "fireworks",               adapters::all_adapters::FireworksAdapter;
+	Together              => "Together",              "together",                adapters::all_adapters::TogetherAdapter;
+	Groq                  => "Groq",                  "groq",                    adapters::all_adapters::GroqAdapter;
+	Aihubmix              => "Aihubmix",              "aihubmix",                adapters::all_adapters::AihubmixAdapter;
+	Kimi                  => "Kimi",                  "kimi",                    adapters::all_adapters::KimiAdapter;
+	Mimo                  => "Mimo",                  "mimo",                    adapters::all_adapters::MimoAdapter;
+	Moonshot              => "Moonshot",              "moonshot",                adapters::all_adapters::MoonshotAdapter;
+	Nebius                => "Nebius",                "nebius",                  adapters::all_adapters::NebiusAdapter;
+	Xai                   => "Xai",                   "xai",                     adapters::all_adapters::XaiAdapter;
+	DeepSeek              => "DeepSeek",              "deepseek",                adapters::all_adapters::DeepSeekAdapter;
+	Mistral               => "Mistral",               "mistral",                 adapters::all_adapters::MistralAdapter;
+	Zai                   => "Zai",                   "zai",                     adapters::all_adapters::ZaiAdapter;
+	BigModel              => "BigModel",              "bigmodel",                adapters::all_adapters::BigModelAdapter;
+	Aliyun                => "Aliyun",                "aliyun",                  adapters::all_adapters::AliyunAdapter;
+	QwenCloud             => "QwenCloud",             "qwen_cloud",              adapters::all_adapters::QwenCloudAdapter;
+	Baidu                 => "Baidu",                 "baidu",                   adapters::all_adapters::BaiduAdapter;
+	Cohere                => "Cohere",                "cohere",                  adapters::all_adapters::CohereAdapter;
+	Ollama                => "Ollama",                "ollama",                  adapters::all_adapters::OllamaAdapter;
+	OllamaCloud           => "OllamaCloud",           "ollama_cloud",            adapters::all_adapters::OllamaCloudAdapter;
+	Omlx                  => "Omlx",                  "omlx",                    adapters::all_adapters::OmlxAdapter;
+	Vertex                => "Vertex",                "vertex",                  adapters::all_adapters::VertexAdapter;
+	GithubCopilot         => "GithubCopilot",         "github_copilot",          adapters::all_adapters::GithubCopilotAdapter;
+	OpenCodeGo            => "OpenCodeGo",            "opencode_go",             adapters::all_adapters::OpenCodeGoAdapter;
+	BedrockApi            => "BedrockApi",            "bedrock_api",             adapters::all_adapters::BedrockApiAdapter;
+	OpenRouter            => "OpenRouter",            "open_router",             adapters::all_adapters::OpenRouterAdapter;
+	AtlasCloud            => "AtlasCloud",            "atlascloud",              adapters::all_adapters::AtlasCloudAdapter;
+	Requesty              => "Requesty",              "requesty",                adapters::all_adapters::RequestyAdapter;
+	ApiRoute              => "ApiRoute",              "api_route",               adapters::all_adapters::ApiRouteAdapter;
+	Heabsy                => "Heabsy",                "heabsy",                  adapters::all_adapters::HeabsyAdapter;
+	Runcrate              => "Runcrate",              "runcrate",                adapters::all_adapters::RuncrateAdapter;
+	CloudGpu              => "CloudGpu",              "cloudgpu",                adapters::all_adapters::CloudGpuAdapter;
+	Cheapaimodel          => "Cheapaimodel",          "cheapaimodel",            adapters::all_adapters::CheapaimodelAdapter;
+	StandardCompute       => "StandardCompute",       "standardcompute",         adapters::all_adapters::StandardComputeAdapter;
+	UberLlm               => "UberLlm",               "uberllm",                 adapters::all_adapters::UberLlmAdapter;
+	Llmtr                 => "Llmtr",                 "llmtr",                   adapters::all_adapters::LlmtrAdapter;
+	Morse                 => "Morse",                 "morse",                   adapters::all_adapters::MorseAdapter;
+	MiniMax               => "MiniMax",               "minimax",                 adapters::all_adapters::MiniMaxAdapter;
 	#[cfg(feature = "bedrock-sigv4")]
-	BedrockSigv4       => "BedrockSigv4",       "bedrock_sigv4",       adapters::all_adapters::BedrockSigv4Adapter;
+	BedrockSigv4          => "BedrockSigv4",          "bedrock_sigv4",           adapters::all_adapters::BedrockSigv4Adapter;
+	BedrockAnthropicApi   => "BedrockAnthropicApi",   "bedrock_anthropic_api",   adapters::all_adapters::BedrockAnthropicApiAdapter;
+	#[cfg(feature = "bedrock-sigv4")]
+	BedrockAnthropicSigv4 => "BedrockAnthropicSigv4", "bedrock_anthropic_sigv4", adapters::all_adapters::BedrockAnthropicSigv4Adapter;
 }
 
 // endregion: --- str & default_key_env_name impl (via macro)
@@ -364,6 +383,36 @@ mod tests {
 		for kind in AdapterKind::all() {
 			let lower = kind.as_lower_str();
 			assert_eq!(AdapterKind::from_lower_str(lower), Some(*kind), "for '{lower}'");
+		}
+
+		Ok(())
+	}
+
+	#[test]
+	fn test_adapter_kind_bedrock_kinds_follow_the_sigv4_feature() -> Result<()> {
+		// -- Setup & Fixtures
+		let all = AdapterKind::all();
+
+		// -- Exec & Check
+		assert_eq!(
+			AdapterKind::from_lower_str("bedrock_anthropic_api"),
+			Some(AdapterKind::BedrockAnthropicApi)
+		);
+		assert!(all.contains(&AdapterKind::BedrockAnthropicApi));
+
+		#[cfg(feature = "bedrock-sigv4")]
+		{
+			assert_eq!(
+				AdapterKind::from_lower_str("bedrock_anthropic_sigv4"),
+				Some(AdapterKind::BedrockAnthropicSigv4)
+			);
+			assert!(all.contains(&AdapterKind::BedrockSigv4));
+			assert!(all.contains(&AdapterKind::BedrockAnthropicSigv4));
+		}
+		#[cfg(not(feature = "bedrock-sigv4"))]
+		{
+			assert_eq!(AdapterKind::from_lower_str("bedrock_sigv4"), None);
+			assert_eq!(AdapterKind::from_lower_str("bedrock_anthropic_sigv4"), None);
 		}
 
 		Ok(())
