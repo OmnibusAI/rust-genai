@@ -1,27 +1,15 @@
-//! AWS event-stream frame parser for Bedrock ConverseStream.
-//!
-//! ConverseStream uses `application/vnd.amazon.eventstream` framing, not SSE. Each message has:
-//!
-//!   [0..4)   total_len (big-endian u32)
-//!   [4..8)   headers_len (big-endian u32)
-//!   [8..12)  prelude_crc (CRC32 of bytes 0..8)
-//!   [12..12+headers_len)  headers
-//!   [12+headers_len..total_len-4)  payload
-//!   [total_len-4..total_len)  message_crc (CRC32 of bytes 0..total_len-4)
-//!
-//! Headers are a series of { name_len u8, name utf8, value_type u8, value_len u16, value bytes }.
-//! We only care about `:event-type` (string, type=7) to dispatch, and `:message-type` (also
-//! string) to detect errors.
-//!
-//! See: https://docs.aws.amazon.com/transcribe/latest/dg/event-stream.html
+//! Bedrock ConverseStream: maps event-stream frames (decoded by `event_stream`) and the Converse
+//! payloads inside them to `InterStreamEvent`s. `:event-type` dispatches; `:message-type` flags
+//! errors.
 
+use super::event_stream::{self, DecodedFrame};
 use crate::adapter::adapters::bedrock::converse::parse_usage;
 use crate::adapter::adapters::support::{StreamerCapturedData, StreamerOptions, new_frame_tap};
 use crate::adapter::inter_stream::{InterStreamEnd, InterStreamEvent, InterStreamThoughtBlock};
 use crate::chat::{ChatOptionsSet, StopReason, ToolCall};
 use crate::webc::FrameTap;
 use crate::{Error, ModelIden, Result};
-use bytes::{Buf, BytesMut};
+use bytes::BytesMut;
 use futures::Stream;
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
@@ -113,99 +101,9 @@ impl BedrockStreamer {
 		self.frame_tap.clone()
 	}
 
-	/// Try to pull one complete event-stream frame from `self.buf` and return its
-	/// decoded payload (event-type + JSON), or None if the buffer doesn't yet contain a full frame.
+	/// Pulls one complete frame from `self.buf`, or `None` if it doesn't yet hold one.
 	fn try_parse_frame(&mut self) -> Result<Option<DecodedFrame>> {
-		// -- Check prelude buffer length
-		if self.buf.len() < 12 {
-			return Ok(None);
-		}
-
-		// -- Parse frame lengths
-		let total_len = u32::from_be_bytes(
-			self.buf
-				.get(0..4)
-				.and_then(|s| <[u8; 4]>::try_from(s).ok())
-				.ok_or_else(|| self.frame_err("failed to read frame total_len".into()))?,
-		) as usize;
-
-		let headers_len = u32::from_be_bytes(
-			self.buf
-				.get(4..8)
-				.and_then(|s| <[u8; 4]>::try_from(s).ok())
-				.ok_or_else(|| self.frame_err("failed to read frame headers_len".into()))?,
-		) as usize;
-
-		// -- Validate lengths and buffer bounds
-		if !(16..=16 * 1024 * 1024).contains(&total_len) {
-			return Err(self.frame_err(format!("invalid event-stream total_len: {total_len}")));
-		}
-
-		if headers_len > total_len.saturating_sub(16) {
-			return Err(self.frame_err(format!(
-				"invalid event-stream headers_len: {headers_len} exceeds maximum allowed for total_len {total_len}"
-			)));
-		}
-
-		if self.buf.len() < total_len {
-			return Ok(None);
-		}
-
-		// -- Validate prelude CRC
-		let prelude_crc = u32::from_be_bytes(
-			self.buf
-				.get(8..12)
-				.and_then(|s| <[u8; 4]>::try_from(s).ok())
-				.ok_or_else(|| self.frame_err("failed to read prelude CRC".into()))?,
-		);
-
-		let prelude_slice = self
-			.buf
-			.get(0..8)
-			.ok_or_else(|| self.frame_err("failed to read prelude slice for CRC".into()))?;
-		let prelude_actual = crc32(prelude_slice);
-		if prelude_crc != prelude_actual {
-			return Err(self.frame_err(format!("prelude CRC mismatch: {prelude_crc} != {prelude_actual}")));
-		}
-
-		// -- Validate message CRC
-		let msg_crc_start = total_len.saturating_sub(4);
-		let msg_crc = u32::from_be_bytes(
-			self.buf
-				.get(msg_crc_start..total_len)
-				.and_then(|s| <[u8; 4]>::try_from(s).ok())
-				.ok_or_else(|| self.frame_err("failed to read message CRC".into()))?,
-		);
-		let msg_slice = self
-			.buf
-			.get(0..msg_crc_start)
-			.ok_or_else(|| self.frame_err("failed to read message slice for CRC".into()))?;
-		let msg_actual = crc32(msg_slice);
-		if msg_crc != msg_actual {
-			return Err(self.frame_err(format!("message CRC mismatch: {msg_crc} != {msg_actual}")));
-		}
-
-		// -- Extract headers and payload
-		let headers_start = 12;
-		let headers_end = headers_start + headers_len;
-		let payload_end = total_len - 4;
-
-		let headers_slice = self
-			.buf
-			.get(headers_start..headers_end)
-			.ok_or_else(|| self.frame_err("failed to slice frame headers".into()))?;
-		let payload_slice = self
-			.buf
-			.get(headers_end..payload_end)
-			.ok_or_else(|| self.frame_err("failed to slice frame payload".into()))?;
-
-		let headers = parse_headers(headers_slice).map_err(|e| self.frame_err(format!("header parse: {e}")))?;
-		let payload = payload_slice.to_vec();
-
-		// -- Advance buffer past frame
-		self.buf.advance(total_len);
-
-		Ok(Some(DecodedFrame { headers, payload }))
+		event_stream::try_parse_frame(&mut self.buf).map_err(|msg| self.frame_err(msg))
 	}
 
 	fn frame_err(&self, msg: String) -> Error {
@@ -453,102 +351,12 @@ impl Stream for BedrockStreamer {
 	}
 }
 
-struct DecodedFrame {
-	headers: std::collections::HashMap<String, String>,
-	payload: Vec<u8>,
-}
-
-/// CRC32 (IEEE 802.3, poly 0xEDB88320) used by AWS event-stream framing.
-///
-/// Hand-rolled to avoid pulling in `crc32fast` for the `bedrock-api` feature. Table is computed
-/// once at first use. This runs on small byte ranges (prelude: 8 bytes; message: up to the
-/// frame size), so the per-byte loop is fine.
-fn crc32(bytes: &[u8]) -> u32 {
-	use std::sync::OnceLock;
-	static TABLE: OnceLock<[u32; 256]> = OnceLock::new();
-	let table = TABLE.get_or_init(|| {
-		let mut t = [0u32; 256];
-		for (i, slot) in t.iter_mut().enumerate() {
-			let mut c = i as u32;
-			for _ in 0..8 {
-				c = if c & 1 != 0 { 0xEDB88320 ^ (c >> 1) } else { c >> 1 };
-			}
-			*slot = c;
-		}
-		t
-	});
-	let mut c: u32 = 0xFFFF_FFFF;
-	for &b in bytes {
-		let idx = ((c ^ b as u32) & 0xFF) as usize;
-		let entry = table.get(idx).copied().unwrap_or_default();
-		c = entry ^ (c >> 8);
-	}
-	c ^ 0xFFFF_FFFF
-}
-
-fn parse_headers(mut raw: &[u8]) -> std::result::Result<std::collections::HashMap<String, String>, String> {
-	let mut out = std::collections::HashMap::new();
-	while !raw.is_empty() {
-		if raw.is_empty() {
-			break;
-		}
-
-		// -- Parse header name
-		let name_len = *raw.first().ok_or("header name length missing")? as usize;
-		let after_name_len = raw.get(1..).ok_or("header name truncated")?;
-		raw = after_name_len;
-		if raw.len() < name_len + 1 {
-			return Err("header name truncated".into());
-		}
-		let name_slice = raw.get(..name_len).ok_or("header name slice truncated")?;
-		let name = std::str::from_utf8(name_slice)
-			.map_err(|e| format!("header name utf8: {e}"))?
-			.to_string();
-		let after_name = raw.get(name_len..).ok_or("header value missing")?;
-		raw = after_name;
-
-		// -- Parse header value type
-		let value_type = *raw.first().ok_or("header value type missing")?;
-		let after_type = raw.get(1..).ok_or("header value payload missing")?;
-		raw = after_type;
-
-		// -- Parse header value
-		// type 7 = string (value_len u16 + bytes). Others we skip.
-		if value_type == 7 {
-			if raw.len() < 2 {
-				return Err("header value length truncated".into());
-			}
-			let value_len_bytes = raw
-				.get(0..2)
-				.and_then(|s| <[u8; 2]>::try_from(s).ok())
-				.ok_or("header value length truncated")?;
-			let value_len = u16::from_be_bytes(value_len_bytes) as usize;
-			let after_val_len = raw.get(2..).ok_or("header value truncated")?;
-			raw = after_val_len;
-			if raw.len() < value_len {
-				return Err("header value truncated".into());
-			}
-			let value_slice = raw.get(..value_len).ok_or("header value slice truncated")?;
-			let value = std::str::from_utf8(value_slice)
-				.map_err(|e| format!("header value utf8: {e}"))?
-				.to_string();
-			let after_val = raw.get(value_len..).ok_or("header payload advance failed")?;
-			raw = after_val;
-			out.insert(name, value);
-		} else {
-			// For simplicity, skip non-string headers by consuming the rest (not strictly correct
-			// but Bedrock only emits string headers for the fields we care about).
-			break;
-		}
-	}
-	Ok(out)
-}
-
 #[cfg(test)]
 mod tests {
 	type Result<T> = core::result::Result<T, Box<dyn std::error::Error>>; // For tests.
 
 	use super::*;
+	use crate::adapter::adapters::bedrock::event_stream::crc32;
 	use futures::StreamExt;
 
 	/// Test only needs a valid ModelIden; the AdapterKind doesn't affect parser behavior.
@@ -556,33 +364,9 @@ mod tests {
 		crate::ModelIden::new(crate::adapter::AdapterKind::BedrockApi, "anthropic.claude-test")
 	}
 
-	/// Build a minimal valid event-stream frame with the given headers and payload.
+	/// Build a minimal valid event-stream frame with an `:event-type` header and the payload.
 	fn build_frame(event_type: &str, payload: &[u8]) -> Vec<u8> {
-		// -- Build headers
-		// Headers: :event-type (string type 7) = event_type
-		// Format per header: name_len u8 | name | type u8 | value_len u16 | value
-		let mut headers = Vec::new();
-		let name = ":event-type";
-		headers.push(name.len() as u8);
-		headers.extend_from_slice(name.as_bytes());
-		headers.push(7);
-		headers.extend_from_slice(&(event_type.len() as u16).to_be_bytes());
-		headers.extend_from_slice(event_type.as_bytes());
-
-		let headers_len = headers.len() as u32;
-		let total_len = 12 + headers_len + payload.len() as u32 + 4;
-
-		// -- Build frame
-		let mut frame = Vec::new();
-		frame.extend_from_slice(&total_len.to_be_bytes());
-		frame.extend_from_slice(&headers_len.to_be_bytes());
-		let prelude_crc = super::crc32(frame.get(..8).unwrap_or_default());
-		frame.extend_from_slice(&prelude_crc.to_be_bytes());
-		frame.extend_from_slice(&headers);
-		frame.extend_from_slice(payload);
-		let msg_crc = super::crc32(&frame);
-		frame.extend_from_slice(&msg_crc.to_be_bytes());
-		frame
+		crate::adapter::adapters::bedrock::event_stream::build_frame(&[(":event-type", event_type)], payload)
 	}
 
 	#[test]
@@ -628,7 +412,7 @@ mod tests {
 		let mut frame = Vec::new();
 		frame.extend_from_slice(&20u32.to_be_bytes());
 		frame.extend_from_slice(&10u32.to_be_bytes());
-		let prelude_crc = super::crc32(frame.get(..8).unwrap_or_default());
+		let prelude_crc = crc32(frame.get(..8).unwrap_or_default());
 		frame.extend_from_slice(&prelude_crc.to_be_bytes());
 		frame.extend_from_slice(&[0u8; 8]);
 

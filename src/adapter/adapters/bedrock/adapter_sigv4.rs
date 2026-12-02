@@ -2,11 +2,11 @@
 //!
 //! Requires the `bedrock-sigv4` Cargo feature.
 
-use crate::adapter::adapters::bedrock::converse::{build_converse_payload, parse_converse_response};
+use crate::adapter::adapters::bedrock::converse::{CONVERSE_PATHS, build_converse_payload, parse_converse_response};
 use crate::adapter::adapters::bedrock::shared::{
-	BEDROCK_RUNTIME_HOST_PREFIX, DEFAULT_REGION, async_stream_bytes, build_service_url, region_from_env,
+	self, async_stream_bytes, build_service_url, endpoint_for_region, resolve_region,
 };
-use crate::adapter::adapters::bedrock::sigv4::{get_credentials, profile_from_auth, sign_request};
+use crate::adapter::adapters::bedrock::sigv4::{resolve_credentials, signed_json_request};
 use crate::adapter::adapters::bedrock::streamer::BedrockStreamer;
 use crate::adapter::{Adapter, AdapterKind, ServiceType, WebRequestData};
 use crate::chat::{ChatOptionsSet, ChatRequest, ChatResponse, ChatStream, ChatStreamResponse};
@@ -17,22 +17,11 @@ use crate::{Error, ModelIden, Result, ServiceTarget};
 
 pub struct BedrockSigv4Adapter;
 
-impl BedrockSigv4Adapter {
-	fn resolve_region() -> String {
-		region_from_env().unwrap_or_else(|| DEFAULT_REGION.to_string())
-	}
-
-	pub(super) fn endpoint_for_region(region: &str) -> String {
-		format!("https://{BEDROCK_RUNTIME_HOST_PREFIX}.{region}.amazonaws.com/")
-	}
-}
-
 impl Adapter for BedrockSigv4Adapter {
 	const DEFAULT_API_KEY_ENV_NAME: Option<&'static str> = None;
 
 	fn default_endpoint(_kind: AdapterKind) -> Endpoint {
-		let region = Self::resolve_region();
-		Endpoint::from_owned(Self::endpoint_for_region(&region))
+		Endpoint::from_owned(endpoint_for_region(&resolve_region()))
 	}
 
 	fn default_auth(_kind: AdapterKind) -> AuthData {
@@ -47,11 +36,11 @@ impl Adapter for BedrockSigv4Adapter {
 		_auth: AuthData,
 		_web_client: &WebClient,
 	) -> Result<Vec<String>> {
-		Ok(crate::adapter::adapters::bedrock::shared::curated_model_names())
+		Ok(shared::curated_model_names())
 	}
 
 	fn get_service_url(model: &ModelIden, service_type: ServiceType, endpoint: Endpoint) -> Result<String> {
-		build_service_url(model, service_type, endpoint, AdapterKind::BedrockSigv4)
+		build_service_url(model, service_type, endpoint, &CONVERSE_PATHS)
 	}
 
 	fn to_web_request_data(
@@ -62,24 +51,18 @@ impl Adapter for BedrockSigv4Adapter {
 	) -> Result<WebRequestData> {
 		let ServiceTarget { endpoint, auth, model } = target;
 
-		// 1. Resolve the selected AWS profile (if any) and its credentials, refreshing if needed.
-		let profile = profile_from_auth(&auth)?;
-		let cached = tokio_block_on(get_credentials(profile.as_deref()))?;
-
-		// 2. Align the default endpoint with the region we sign for.
-		let endpoint = override_endpoint_region(endpoint, &cached.region);
-
-		// 3. Build the Converse JSON payload.
-		let payload = build_converse_payload(&model, chat_req, options_set)?;
-
-		// 4. Compute URL
-		let url = Self::get_service_url(&model, service_type, endpoint)?;
-
-		// 5. Sign the request — we serialize the body for the payload hash.
-		let body_bytes = serde_json::to_vec(&payload)?;
-		let headers = sign_request(&cached.creds, &cached.region, &url, &body_bytes)?;
-
-		Ok(WebRequestData { url, headers, payload })
+		let cached = resolve_credentials(model.adapter_kind, &auth)?;
+		signed_json_request(
+			model.adapter_kind,
+			&cached.creds,
+			&cached.region,
+			endpoint,
+			|endpoint| {
+				let payload = build_converse_payload(&model, chat_req, options_set)?;
+				let url = Self::get_service_url(&model, service_type, endpoint)?;
+				Ok((url, payload))
+			},
+		)
 	}
 
 	fn to_chat_response(
@@ -127,30 +110,14 @@ impl Adapter for BedrockSigv4Adapter {
 	}
 }
 
-/// Rebuilds the default endpoint for the region we sign for (which may come from
-/// `~/.aws/config`); a user-supplied endpoint is left alone.
-fn override_endpoint_region(endpoint: Endpoint, signed_region: &str) -> Endpoint {
-	let env_default = BedrockSigv4Adapter::endpoint_for_region(&BedrockSigv4Adapter::resolve_region());
-	if endpoint.base_url() == env_default {
-		Endpoint::from_owned(BedrockSigv4Adapter::endpoint_for_region(signed_region))
-	} else {
-		endpoint
-	}
-}
-
-/// Run a future to completion on the current Tokio runtime; the adapter trait is sync, so this
-/// blocks the calling worker thread.
-fn tokio_block_on<F: std::future::Future>(fut: F) -> F::Output {
-	tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
-}
-
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::adapter::adapters::bedrock::shared::override_endpoint_region;
 
 	/// A region that differs from the ambient `AWS_REGION`, to keep the test deterministic.
 	fn region_different_from_env() -> &'static str {
-		if BedrockSigv4Adapter::resolve_region() == "eu-west-1" {
+		if resolve_region() == "eu-west-1" {
 			"us-west-2"
 		} else {
 			"eu-west-1"

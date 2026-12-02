@@ -14,9 +14,10 @@
 //! Without the cache, a long-lived process would keep signing with credentials that expired an hour after start-up
 //! (`provide_credentials()` returns a frozen snapshot).
 
-use super::shared::{DEFAULT_REGION, region_from_env};
+use super::shared::{override_endpoint_region, resolve_region};
 use crate::Headers;
-use crate::resolver::AuthData;
+use crate::adapter::{AdapterKind, WebRequestData};
+use crate::resolver::{AuthData, Endpoint};
 use crate::{Error, Result};
 use aws_config::SdkConfig;
 use aws_config::retry::RetryConfig;
@@ -77,7 +78,7 @@ pub(super) struct CachedCreds {
 ///
 /// `profile` is an AWS named profile; `None` follows the ambient chain (`AWS_PROFILE`, else
 /// `default`). A failed refresh keeps the previous entry, so the next call retries.
-pub(super) async fn get_credentials(profile: Option<&str>) -> Result<CachedCreds> {
+async fn get_credentials(adapter_kind: AdapterKind, profile: Option<&str>) -> Result<CachedCreds> {
 	let key = normalize_profile(profile);
 	let now = SystemTime::now();
 
@@ -93,12 +94,12 @@ pub(super) async fn get_credentials(profile: Option<&str>) -> Result<CachedCreds
 	// (SSO, AssumeRole, `credential_process`, IMDS).
 	let (provider, region, load_timeout) = match cached_for(&key) {
 		Some(cached) => (cached.provider.clone(), cached.region.clone(), cached.load_timeout),
-		None => load_aws_config(key.as_deref()).await?,
+		None => load_aws_config(adapter_kind, key.as_deref()).await?,
 	};
 
 	let creds = fetch_credentials(&provider, load_timeout)
 		.await
-		.map_err(|err| creds_err(key.as_deref(), err))?;
+		.map_err(|err| creds_err(adapter_kind, key.as_deref(), err))?;
 
 	let cached = CachedCreds {
 		deadline: deadline(creds.expiry(), now, jitter_fraction()),
@@ -184,19 +185,24 @@ fn normalize_profile(profile: Option<&str>) -> ProfileKey {
 ///
 /// A blank value means "no profile", like an empty `AWS_PROFILE`. `RequestOverride` keeps the
 /// ambient chain, since the client applies that override to the final request itself.
-pub(super) fn profile_from_auth(auth: &AuthData) -> Result<ProfileKey> {
+fn profile_from_auth(adapter_kind: AdapterKind, auth: &AuthData) -> Result<ProfileKey> {
 	let profile = match auth {
 		AuthData::None | AuthData::RequestOverride { .. } => None,
 		AuthData::MultiKeys(keys) => Some(
 			keys.get(PROFILE_AUTH_KEY)
-				.ok_or_else(|| aws_err(format!("AuthData::MultiKeys requires a '{PROFILE_AUTH_KEY}' entry")))?
+				.ok_or_else(|| {
+					aws_err(
+						adapter_kind,
+						format!("AuthData::MultiKeys requires a '{PROFILE_AUTH_KEY}' entry"),
+					)
+				})?
 				.to_owned(),
 		),
 		// The single-valued forms (`Key`, `FromEnv`).
 		single => Some(
 			single
 				.single_key_value()
-				.map_err(|err| aws_err(format!("AWS profile lookup failed: {err}")))?,
+				.map_err(|err| aws_err(adapter_kind, format!("AWS profile lookup failed: {err}")))?,
 		),
 	};
 
@@ -204,7 +210,10 @@ pub(super) fn profile_from_auth(auth: &AuthData) -> Result<ProfileKey> {
 }
 
 /// Loads `aws-config`'s chain for `profile`, returning `(provider, region, load_timeout)`.
-async fn load_aws_config(profile: Option<&str>) -> Result<(SharedCredentialsProvider, String, Duration)> {
+async fn load_aws_config(
+	adapter_kind: AdapterKind,
+	profile: Option<&str>,
+) -> Result<(SharedCredentialsProvider, String, Duration)> {
 	use aws_config::BehaviorVersion;
 
 	let mut loader = aws_config::defaults(BehaviorVersion::latest());
@@ -213,23 +222,22 @@ async fn load_aws_config(profile: Option<&str>) -> Result<(SharedCredentialsProv
 	}
 	let config = loader.load().await;
 
-	let region = config
-		.region()
-		.map(|r| r.as_ref().to_string())
-		.or_else(region_from_env)
-		.unwrap_or_else(|| DEFAULT_REGION.to_string());
+	let region = config.region().map(|r| r.as_ref().to_string()).unwrap_or_else(resolve_region);
 
 	let provider = config
 		.credentials_provider()
-		.ok_or_else(|| aws_err("AWS credentials (no provider found in default chain)"))?;
+		.ok_or_else(|| aws_err(adapter_kind, "AWS credentials (no provider found in default chain)"))?;
 
 	Ok((provider, region, load_timeout(&config)))
 }
 
 /// Credential-resolution failure, naming the profile when the caller selected one.
-fn creds_err(profile: Option<&str>, err: impl std::fmt::Display) -> Error {
+fn creds_err(adapter_kind: AdapterKind, profile: Option<&str>, err: impl std::fmt::Display) -> Error {
 	let for_profile = profile.map(|profile| format!(" for profile '{profile}'")).unwrap_or_default();
-	aws_err(format!("AWS credential resolution failed{for_profile}: {err}"))
+	aws_err(
+		adapter_kind,
+		format!("AWS credential resolution failed{for_profile}: {err}"),
+	)
 }
 
 /// `true` once `now` is within `REFRESH_BUFFER` of the deadline.
@@ -254,10 +262,42 @@ fn jitter_fraction() -> f64 {
 	((hasher.finish() >> 11) as f64 / (1_u64 << 53) as f64) * 0.5
 }
 
+/// Resolves the AWS profile `auth` selects and its credentials, refreshing them if needed. Blocks
+/// on the credential chain (see [`tokio_block_on`]).
+pub(super) fn resolve_credentials(adapter_kind: AdapterKind, auth: &AuthData) -> Result<CachedCreds> {
+	let profile = profile_from_auth(adapter_kind, auth)?;
+	tokio_block_on(get_credentials(adapter_kind, profile.as_deref()))
+}
+
+/// Builds a SigV4-signed JSON request for `region`. The default `endpoint` is first aligned with
+/// `region` (a user-supplied one is left alone), then `build` returns the URL and payload for it,
+/// and the payload is signed as reqwest's `.json()` will serialize it.
+pub(super) fn signed_json_request(
+	adapter_kind: AdapterKind,
+	creds: &Credentials,
+	region: &str,
+	endpoint: Endpoint,
+	build: impl FnOnce(Endpoint) -> Result<(String, serde_json::Value)>,
+) -> Result<WebRequestData> {
+	let endpoint = override_endpoint_region(endpoint, region);
+	let (url, payload) = build(endpoint)?;
+
+	let body_bytes = serde_json::to_vec(&payload)?;
+	let headers = sign_request(adapter_kind, creds, region, &url, &body_bytes)?;
+
+	Ok(WebRequestData { url, headers, payload })
+}
+
 /// Sign a POST request (url + JSON body) for Bedrock Runtime and return the resulting
 /// headers ready to be merged into [`Headers`]. The body is passed by reference so we don't
 /// double-copy.
-pub(super) fn sign_request(creds: &Credentials, region: &str, url: &str, body: &[u8]) -> Result<Headers> {
+fn sign_request(
+	adapter_kind: AdapterKind,
+	creds: &Credentials,
+	region: &str,
+	url: &str,
+	body: &[u8],
+) -> Result<Headers> {
 	let identity = creds.clone().into();
 
 	let signing_params = v4::SigningParams::builder()
@@ -267,21 +307,22 @@ pub(super) fn sign_request(creds: &Credentials, region: &str, url: &str, body: &
 		.time(SystemTime::now())
 		.settings(SigningSettings::default())
 		.build()
-		.map_err(|err| sign_err(format!("signing params: {err}")))?
+		.map_err(|err| sign_err(adapter_kind, format!("signing params: {err}")))?
 		.into();
 
 	// Minimum headers SigV4 needs to hash: Host + Content-Type. We pass the full body as a
 	// `SignableBody::Bytes` so the signer computes x-amz-content-sha256 for us.
-	let host = url_host(url).ok_or_else(|| sign_err(format!("could not extract host from url: {url}")))?;
+	let host =
+		url_host(url).ok_or_else(|| sign_err(adapter_kind, format!("could not extract host from url: {url}")))?;
 
 	// The sig headers to include at signing time. We pass the ones we intend to send.
 	let signing_headers: Vec<(&str, &str)> = vec![("host", host), ("content-type", "application/json")];
 
 	let signable = SignableRequest::new("POST", url, signing_headers.into_iter(), SignableBody::Bytes(body))
-		.map_err(|err| sign_err(format!("signable request: {err}")))?;
+		.map_err(|err| sign_err(adapter_kind, format!("signable request: {err}")))?;
 
 	let (signing_instructions, _sig) = sign(signable, &signing_params)
-		.map_err(|err| sign_err(format!("sign: {err}")))?
+		.map_err(|err| sign_err(adapter_kind, format!("sign: {err}")))?
 		.into_parts();
 
 	// SigningInstructions carries headers (and possibly query params) to attach to the
@@ -295,18 +336,24 @@ pub(super) fn sign_request(creds: &Credentials, region: &str, url: &str, body: &
 	Ok(Headers::from(genai_headers_vec))
 }
 
-fn aws_err(feature: impl Into<String>) -> Error {
+fn aws_err(adapter_kind: AdapterKind, feature: impl Into<String>) -> Error {
 	Error::AdapterNotSupported {
-		adapter_kind: crate::adapter::AdapterKind::BedrockSigv4,
+		adapter_kind,
 		feature: feature.into(),
 	}
 }
 
-fn sign_err(msg: String) -> Error {
+fn sign_err(adapter_kind: AdapterKind, msg: String) -> Error {
 	Error::AdapterNotSupported {
-		adapter_kind: crate::adapter::AdapterKind::BedrockSigv4,
+		adapter_kind,
 		feature: format!("SigV4 signing failed: {msg}"),
 	}
+}
+
+/// Run a future to completion on the current Tokio runtime; the adapter trait is sync, so this
+/// blocks the calling worker thread. Panics on a `current_thread` runtime (`block_in_place`).
+fn tokio_block_on<F: std::future::Future>(fut: F) -> F::Output {
+	tokio::task::block_in_place(|| tokio::runtime::Handle::current().block_on(fut))
 }
 
 fn url_host(url: &str) -> Option<&str> {
@@ -324,6 +371,8 @@ mod tests {
 	use std::sync::Arc;
 	use std::sync::atomic::{AtomicUsize, Ordering};
 	use tokio::sync::Notify;
+
+	const KIND: AdapterKind = AdapterKind::BedrockSigv4;
 
 	fn epoch_secs(secs: u64) -> SystemTime {
 		SystemTime::UNIX_EPOCH + Duration::from_secs(secs)
@@ -406,17 +455,17 @@ mod tests {
 
 	#[test]
 	fn profile_comes_from_the_auth_data() {
-		assert_eq!(profile_from_auth(&AuthData::None).unwrap(), None);
+		assert_eq!(profile_from_auth(KIND, &AuthData::None).unwrap(), None);
 		assert_eq!(
-			profile_from_auth(&AuthData::Key("dev".to_string())).unwrap(),
+			profile_from_auth(KIND, &AuthData::Key("dev".to_string())).unwrap(),
 			Some("dev".to_string())
 		);
-		assert_eq!(profile_from_auth(&AuthData::Key(" ".to_string())).unwrap(), None);
+		assert_eq!(profile_from_auth(KIND, &AuthData::Key(" ".to_string())).unwrap(), None);
 		assert_eq!(
-			profile_from_auth(&AuthData::from_multi(HashMap::from([(
-				PROFILE_AUTH_KEY.to_string(),
-				"prod".to_string()
-			)])))
+			profile_from_auth(
+				KIND,
+				&AuthData::from_multi(HashMap::from([(PROFILE_AUTH_KEY.to_string(), "prod".to_string())]))
+			)
 			.unwrap(),
 			Some("prod".to_string())
 		);
@@ -425,7 +474,7 @@ mod tests {
 	#[test]
 	fn multi_keys_without_a_profile_is_an_error() {
 		let auth = AuthData::from_multi(HashMap::new());
-		assert!(profile_from_auth(&auth).is_err(), "a profile key is required");
+		assert!(profile_from_auth(KIND, &auth).is_err(), "a profile key is required");
 	}
 
 	#[test]
@@ -435,7 +484,7 @@ mod tests {
 			url: String::new(),
 			headers: Headers::default(),
 		};
-		assert_eq!(profile_from_auth(&auth).unwrap(), None);
+		assert_eq!(profile_from_auth(KIND, &auth).unwrap(), None);
 	}
 
 	#[test]
@@ -444,7 +493,7 @@ mod tests {
 		// process environment (which the crate's `unsafe_code = "forbid"` lint rules out).
 		let value = std::env::var("PATH").expect("PATH must be set");
 
-		let profile = profile_from_auth(&AuthData::from_env("PATH")).expect("PATH is set");
+		let profile = profile_from_auth(KIND, &AuthData::from_env("PATH")).expect("PATH is set");
 
 		let expected = value.trim();
 		let expected = (!expected.is_empty()).then(|| expected.to_owned());
@@ -454,19 +503,19 @@ mod tests {
 	#[test]
 	fn env_auth_for_a_missing_variable_is_an_error() {
 		let auth = AuthData::from_env("GENAI_TEST_NO_SUCH_PROFILE_ENV");
-		assert!(profile_from_auth(&auth).is_err());
+		assert!(profile_from_auth(KIND, &auth).is_err());
 	}
 
 	// region:    --- Errors
 
 	#[test]
 	fn credential_errors_name_the_profile() {
-		let named = creds_err(Some("dev"), "boom");
+		let named = creds_err(KIND, Some("dev"), "boom");
 		assert!(named.to_string().contains("profile 'dev'"), "{named}");
 		assert!(named.to_string().contains("boom"), "{named}");
 
 		// Nothing to name when the ambient chain was used.
-		let ambient = creds_err(None, "boom");
+		let ambient = creds_err(KIND, None, "boom");
 		assert!(!ambient.to_string().contains("profile"), "{ambient}");
 	}
 
@@ -605,7 +654,7 @@ mod tests {
 		let calls = Arc::new(AtomicUsize::new(0));
 		seed(Some("test-fresh"), "AKIACACHED", "eu-west-1", &calls);
 
-		let cached = get_credentials(Some("test-fresh")).await.expect("cached credentials");
+		let cached = get_credentials(KIND, Some("test-fresh")).await.expect("cached credentials");
 
 		assert_eq!(cached.creds.access_key_id(), "AKIACACHED");
 		assert_eq!(cached.region, "eu-west-1");
@@ -618,7 +667,9 @@ mod tests {
 		let key = seed(Some("test-refresh"), "AKIAOLD", "eu-west-1", &calls);
 		expire(&key);
 
-		let refreshed = get_credentials(Some("test-refresh")).await.expect("refreshed credentials");
+		let refreshed = get_credentials(KIND, Some("test-refresh"))
+			.await
+			.expect("refreshed credentials");
 
 		assert_eq!(calls.load(Ordering::SeqCst), 1, "an expired entry must re-fetch");
 		assert_eq!(
@@ -635,8 +686,8 @@ mod tests {
 		seed(Some("test-dev"), "AKIADEV", "eu-west-1", &calls);
 		seed(Some("test-prod"), "AKIAPROD", "us-east-1", &calls);
 
-		let dev = get_credentials(Some("test-dev")).await.expect("dev credentials");
-		let prod = get_credentials(Some("test-prod")).await.expect("prod credentials");
+		let dev = get_credentials(KIND, Some("test-dev")).await.expect("dev credentials");
+		let prod = get_credentials(KIND, Some("test-prod")).await.expect("prod credentials");
 
 		assert_eq!(dev.creds.access_key_id(), "AKIADEV");
 		assert_eq!(prod.creds.access_key_id(), "AKIAPROD");
@@ -687,10 +738,10 @@ mod tests {
 		let calls = Arc::new(AtomicUsize::new(0));
 		seed(Some("test-other"), "AKIAFAST", "us-east-1", &calls);
 
-		let slow = tokio::spawn(async move { get_credentials(Some("test-slow")).await });
+		let slow = tokio::spawn(async move { get_credentials(KIND, Some("test-slow")).await });
 		entered.notified().await;
 
-		let other = tokio::time::timeout(Duration::from_secs(5), get_credentials(Some("test-other")))
+		let other = tokio::time::timeout(Duration::from_secs(5), get_credentials(KIND, Some("test-other")))
 			.await
 			.expect("another profile must resolve while a fetch is in flight")
 			.expect("the cached credentials should be usable");
@@ -729,7 +780,7 @@ mod tests {
 		expire(&key);
 		let started = tokio::time::Instant::now();
 
-		let Err(err) = get_credentials(Some("test-hung")).await else {
+		let Err(err) = get_credentials(KIND, Some("test-hung")).await else {
 			panic!("a hung fetch must fail");
 		};
 		assert!(err.to_string().contains("timed out"), "{err}");

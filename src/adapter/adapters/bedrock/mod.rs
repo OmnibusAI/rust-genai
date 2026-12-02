@@ -16,6 +16,9 @@
 //! Both adapters use the Converse API which normalizes chat requests across Bedrock's
 //! publishers (Anthropic, Amazon Nova, Meta Llama, Mistral, Cohere, AI21).
 //!
+//! `shared` holds the endpoint, URL and bearer-token helpers, `sigv4` the credential chain and
+//! signing, and `event_stream` the AWS event-stream frame decoder.
+//!
 //! Usage: namespace model names with `bedrock_api::` (default) or `bedrock_sigv4::`, e.g.
 //!   `bedrock_api::anthropic.claude-sonnet-4-5-20250929-v1:0`
 //!   `bedrock_sigv4::amazon.nova-pro-v1:0`
@@ -26,6 +29,7 @@
 
 mod adapter_api;
 mod converse;
+mod event_stream;
 mod shared;
 mod streamer;
 

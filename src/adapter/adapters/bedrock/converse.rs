@@ -4,6 +4,7 @@
 //! work lives here. Publisher-specific bits (reasoning budget, etc.) go under
 //! `additionalModelRequestFields` via [`BedrockPublisher`].
 
+use super::shared::{ServicePaths, anthropic_model_name};
 use crate::adapter::adapters::anthropic::{AnthropicAdapter, AnthropicModel, insert_anthropic_reasoning};
 use crate::chat::{
 	Binary, BinarySource, ChatOptionsSet, ChatRequest, ChatResponse, ChatRole, ContentPart, MessageContent,
@@ -14,6 +15,12 @@ use crate::{Error, ModelIden, Result};
 use serde_json::{Map, Value, json};
 use tracing::warn;
 use value_ext::JsonValueExt;
+
+/// `Converse` and `ConverseStream` path suffixes.
+pub(super) const CONVERSE_PATHS: ServicePaths = ServicePaths {
+	chat: "converse",
+	chat_stream: "converse-stream",
+};
 
 /// Which Bedrock publisher a model ID targets. Used only to fill
 /// `additionalModelRequestFields` — message shape is identical across publishers.
@@ -364,10 +371,6 @@ fn anthropic_reasoning_fields(
 	}
 
 	Ok(fields.as_object().is_some_and(|fields| !fields.is_empty()).then_some(fields))
-}
-
-fn anthropic_model_name(model_id: &str) -> &str {
-	model_id.split_once("anthropic.").map_or(model_id, |(_, name)| name)
 }
 
 /// Nova's `maxReasoningEffort` for a genai effort, or `None` for reasoning off.
