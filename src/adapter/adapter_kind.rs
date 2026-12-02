@@ -234,6 +234,8 @@ adapter_kind_str_maps! {
 	Llmtr              => "Llmtr",              "llmtr",               adapters::all_adapters::LlmtrAdapter;
 	Morse              => "Morse",              "morse",               adapters::all_adapters::MorseAdapter;
 	MiniMax            => "MiniMax",            "minimax",             adapters::all_adapters::MiniMaxAdapter;
+	#[cfg(feature = "bedrock-sigv4")]
+	BedrockSigv4       => "BedrockSigv4",       "bedrock_sigv4",       adapters::all_adapters::BedrockSigv4Adapter;
 }
 
 // endregion: --- str & default_key_env_name impl (via macro)
