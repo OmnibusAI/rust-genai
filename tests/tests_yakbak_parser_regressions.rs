@@ -203,6 +203,43 @@ async fn openai_stream_answered_with_plain_json_ends_with_the_body() -> TestResu
 	Ok(())
 }
 
+// A cassette with a status sidecar replays that status: a 400 reaches the caller as an HTTP error.
+#[tokio::test]
+async fn openai_replays_recorded_error_status() -> TestResult<()> {
+	let (client, _server) = replay_client("openai", "http_status_400_regression").await?;
+	let error = client
+		.exec_chat("gpt-4o-mini", ChatRequest::from_user("hi"), None)
+		.await
+		.err()
+		.ok_or("a 400 response should fail the call")?;
+	assert_eq!(error.status().map(|s| s.as_u16()), Some(400), "error: {error}");
+	assert!(error.to_string().contains("invalid_request_error"), "error: {error}");
+	Ok(())
+}
+
+// The same 400 on a stream ends it with an error wrapping the HTTP failure.
+#[tokio::test]
+async fn openai_stream_replays_recorded_error_status() -> TestResult<()> {
+	let (client, _server) = replay_client("openai", "http_status_400_regression").await?;
+	let res = client
+		.exec_chat_stream("gpt-4o-mini", ChatRequest::from_user("hi"), None)
+		.await?;
+	let events: Vec<_> = res.stream.collect().await;
+	let error = events
+		.into_iter()
+		.find_map(|event| event.err())
+		.ok_or("the stream should end with an error")?;
+	let Error::WebStream { error, .. } = error else {
+		return Err(format!("expected Error::WebStream, got: {error}").into());
+	};
+	let Some(Error::HttpError { status, body, .. }) = error.downcast_ref::<Error>() else {
+		return Err(format!("expected Error::HttpError, got: {error}").into());
+	};
+	assert_eq!(status.as_u16(), 400);
+	assert!(body.contains("invalid_request_error"), "body: {body}");
+	Ok(())
+}
+
 // #302: keep each Gemini signature next to the part it arrived on.
 #[tokio::test]
 async fn gemini_nonstream_keeps_signature_on_function_call() -> TestResult<()> {

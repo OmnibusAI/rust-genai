@@ -4,6 +4,10 @@
 //! - **Replay mode**: serves `.txt` files from a cassette directory in lexicographic order.
 //!
 //! No manifest files needed — content-type is inferred from the response body.
+//!
+//! A non-200 response also gets a sidecar holding its HTTP status, named after the body file
+//! (`response_000.txt` → `response_000.status`, content e.g. `400`). A body with no sidecar
+//! replays as 200.
 
 mod server;
 

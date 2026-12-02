@@ -8,7 +8,7 @@ use hyper_util::rt::TokioIo;
 use serde_json::Value;
 use std::convert::Infallible;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use tokio::net::TcpListener;
@@ -19,6 +19,12 @@ type BoxBody = http_body_util::combinators::BoxBody<Bytes, Infallible>;
 
 /// Chunk size for replay responses (matches typical TCP/HTTP chunk boundaries).
 pub const REPLAY_CHUNK_SIZE: usize = 8192;
+
+/// Extension of the optional sidecar holding a response's HTTP status (e.g. `response_000.status`).
+const STATUS_EXT: &str = "status";
+
+/// Status replayed when a response has no status sidecar.
+const DEFAULT_STATUS: u16 = 200;
 
 pub enum Mode {
 	Record { backend_url: String, cassette_dir: PathBuf },
@@ -226,6 +232,7 @@ async fn handle_record(req: Request<Incoming>, state: &RecordState) -> Result<Re
 	tokio::fs::write(&filepath, &resp_body)
 		.await
 		.map_err(|e| format!("write: {e}"))?;
+	write_status(&filepath, status).await?;
 	eprintln!(
 		"[yakbak] SAVED {} ({} bytes, status={}, ct={})",
 		filepath.display(),
@@ -284,13 +291,15 @@ async fn handle_replay(req: Request<Incoming>, state: &ReplayState) -> Result<Re
 
 	let body = tokio::fs::read(file).await.map_err(|e| format!("read: {e}"))?;
 	let body_str = String::from_utf8_lossy(&body);
+	let status = read_status(file).await?;
 
 	// -- Infer content-type from body content
 	let content_type = infer_content_type(&body_str);
 	eprintln!(
-		"[yakbak] REPLAY {} ({} bytes, ct={}, chunk_size={})",
+		"[yakbak] REPLAY {} ({} bytes, status={}, ct={}, chunk_size={})",
 		file.display(),
 		body.len(),
+		status,
 		content_type,
 		REPLAY_CHUNK_SIZE,
 	);
@@ -307,10 +316,36 @@ async fn handle_replay(req: Request<Incoming>, state: &ReplayState) -> Result<Re
 	let stream_body = StreamBody::new(stream);
 
 	Response::builder()
-		.status(200)
+		.status(status)
 		.header("content-type", content_type)
 		.body(stream_body.boxed())
 		.map_err(|e| format!("build response: {e}"))
+}
+
+/// Write the status sidecar for `body_path`. A 200 needs no sidecar, so any stale one is removed.
+async fn write_status(body_path: &Path, status: u16) -> Result<(), String> {
+	let status_path = body_path.with_extension(STATUS_EXT);
+	if status == DEFAULT_STATUS {
+		match tokio::fs::remove_file(&status_path).await {
+			Ok(()) => Ok(()),
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+			Err(e) => Err(format!("remove {}: {e}", status_path.display())),
+		}
+	} else {
+		tokio::fs::write(&status_path, format!("{status}\n"))
+			.await
+			.map_err(|e| format!("write {}: {e}", status_path.display()))
+	}
+}
+
+/// Read the status sidecar for `body_path`, defaulting to 200 when there is none.
+async fn read_status(body_path: &Path) -> Result<u16, String> {
+	let status_path = body_path.with_extension(STATUS_EXT);
+	match tokio::fs::read_to_string(&status_path).await {
+		Ok(text) => text.trim().parse().map_err(|e| format!("parse {}: {e}", status_path.display())),
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(DEFAULT_STATUS),
+		Err(e) => Err(format!("read {}: {e}", status_path.display())),
+	}
 }
 
 /// Infer content-type from body text.
