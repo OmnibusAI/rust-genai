@@ -42,6 +42,9 @@
 //! # Record only Bedrock scenarios (AWS_REGION defaults to us-east-1):
 //! AWS_BEARER_TOKEN_BEDROCK=... cargo test --test tests_yakbak_record -- --ignored record_bedrock
 //!
+//! # Record only Bedrock Anthropic (InvokeModel) scenarios, against Claude Opus 5.5 in us-west-2:
+//! AWS_REGION=us-west-2 AWS_BEARER_TOKEN_BEDROCK=... cargo test --test tests_yakbak_record -- --ignored record_bedrock_anthropic
+//!
 //! Optional env vars for custom endpoints: `OPENAI_BASE_URL`, `GEMINI_BASE_URL`, `GITHUB_COPILOT_BASE_URL`, `OLLAMA_CLOUD_BASE_URL`, `BEDROCK_BASE_URL`.
 //!
 //! Each test records a response cassette to `tests/data/yakbak/{provider}/{scenario}/`.
@@ -51,7 +54,7 @@ mod support;
 use genai::chat::*;
 use serde_json::{Value, json};
 use support::yakbak::record_client;
-use support::{TestResult, extract_stream_end};
+use support::{TestResult, extract_stream_end, get_big_content};
 
 fn openai_backend() -> String {
 	std::env::var("OPENAI_BASE_URL").unwrap_or_else(|_| "https://api.openai.com/v1/".to_string())
@@ -1274,3 +1277,240 @@ async fn record_bedrock_reasoning_tool_non_stream() -> TestResult<()> {
 }
 
 // endregion: --- Bedrock
+
+// region:    --- Bedrock Anthropic
+
+// Anthropic Messages through `InvokeModel`. The bearer adapter, since yakbak strips `host` in record
+// mode and a SigV4 signature made for 127.0.0.1 would fail at AWS.
+const BEDROCK_ANTHROPIC_MODEL: &str = "bedrock_anthropic_api::us.anthropic.claude-opus-5-5";
+
+/// The beta that enables `thinking.block_binding`; Bedrock takes betas in the body.
+const BEDROCK_ANTHROPIC_BINDING_BETA: &str = "thinking-binding-controls-2026-08-01";
+
+/// A system prompt well over the prompt-cache minimum (about 35K tokens).
+fn bedrock_anthropic_cache_system() -> TestResult<String> {
+	Ok(get_big_content()?.repeat(3))
+}
+
+/// The picnic tool request behind a large, cached system prompt.
+fn bedrock_anthropic_cache_tool_request() -> TestResult<ChatRequest> {
+	Ok(ChatRequest::new(vec![
+		ChatMessage::system(bedrock_anthropic_cache_system()?).with_options(CacheControl::Ephemeral),
+		ChatMessage::user(
+			"Ignore the code above. I'm planning a picnic and can't decide between Paris and Lyon, France. \
+			 Think it through step by step, then check the weather (in C) for the city you'd consider first.",
+		),
+	])
+	.append_tool(Tool::new("get_weather").with_schema(json!({
+		"type": "object",
+		"properties": {
+			"city": { "type": "string" },
+			"country": { "type": "string" },
+			"unit": { "type": "string", "enum": ["C", "F"] }
+		},
+		"required": ["city", "country", "unit"],
+	}))))
+}
+
+fn bedrock_anthropic_binding_options(prefix_mismatch_behavior: &str) -> ChatOptions {
+	bedrock_reasoning_options()
+		.with_reasoning_effort(ReasoningEffort::High)
+		.with_extra_body(json!({
+			"anthropic_beta": [BEDROCK_ANTHROPIC_BINDING_BETA],
+			"thinking": {
+				"type": "adaptive",
+				"display": "summarized",
+				"block_binding": { "prefix_mismatch_behavior": prefix_mismatch_behavior },
+			},
+		}))
+}
+
+const BEDROCK_ANTHROPIC_BINDING_QUESTION: &str =
+	"My favorite number is 7. What is the sum of the first 12 prime numbers? Check your arithmetic.";
+const BEDROCK_ANTHROPIC_BINDING_QUESTION_EDITED: &str =
+	"My favorite number is 9. What is the sum of the first 12 prime numbers? Check your arithmetic.";
+const BEDROCK_ANTHROPIC_BINDING_FOLLOW_UP: &str = "Now multiply that sum by my favorite number.";
+
+/// Streams the binding probe's first turn, then replays its signed thinking after editing the
+/// earlier user message.
+async fn record_bedrock_anthropic_binding(scenario: &str, prefix_mismatch_behavior: &str) -> TestResult<()> {
+	let (client, mut server) = record_client("bedrock_anthropic", scenario, &bedrock_backend()).await?;
+	let options = bedrock_anthropic_binding_options(prefix_mismatch_behavior);
+
+	// -- Turn 1: a signed thinking block
+	let first_request = ChatRequest::new(vec![ChatMessage::user(BEDROCK_ANTHROPIC_BINDING_QUESTION)]);
+	let stream_res = client
+		.exec_chat_stream(BEDROCK_ANTHROPIC_MODEL, first_request, Some(&options))
+		.await?;
+	let first = extract_stream_end(stream_res.stream).await?;
+	let content = first.stream_end.captured_content.clone().ok_or("captured content")?;
+	eprintln!(
+		"[record] Reasoning: {} bytes, signature chunks: {}, parts: {:?}",
+		first.reasoning_content.as_deref().map(str::len).unwrap_or(0),
+		first.thought_signature_chunks.len(),
+		content
+			.parts()
+			.iter()
+			.map(|part| match part {
+				ContentPart::ThoughtSignature(_) => "signature",
+				ContentPart::ReasoningContent(_) => "reasoning",
+				ContentPart::Text(_) => "text",
+				_ => "other",
+			})
+			.collect::<Vec<_>>(),
+	);
+	if first.thought_signature_chunks.is_empty() {
+		return Err("turn 1 should think (a signed block); re-record".into());
+	}
+
+	// -- Turn 2: the same thinking, after an edited earlier message
+	let second_request = ChatRequest::new(vec![
+		ChatMessage::user(BEDROCK_ANTHROPIC_BINDING_QUESTION_EDITED),
+		ChatMessage::assistant(content),
+		ChatMessage::user(BEDROCK_ANTHROPIC_BINDING_FOLLOW_UP),
+	]);
+	let mut stream = client
+		.exec_chat_stream(BEDROCK_ANTHROPIC_MODEL, second_request, Some(&options))
+		.await?
+		.stream;
+	while let Some(event) = futures::StreamExt::next(&mut stream).await {
+		match event {
+			Ok(ChatStreamEvent::End(end)) => {
+				eprintln!(
+					"[record] Turn 2 ended: stop {:?}, usage {:?}",
+					end.captured_stop_reason, end.captured_usage
+				);
+				break;
+			}
+			Ok(_) => (),
+			Err(err) => {
+				eprintln!("[record] Turn 2 error: {err}");
+				break;
+			}
+		}
+	}
+
+	server.shutdown().await;
+	Ok(())
+}
+
+/// Adaptive thinking with a tool, behind a cached system prompt: two streamed turns, the first
+/// writing the cache and the second reading it. Needs `AWS_REGION=us-west-2` and a Bedrock API key.
+#[tokio::test]
+#[ignore]
+async fn record_bedrock_anthropic_cache_thinking_tool_stream() -> TestResult<()> {
+	let (client, mut server) =
+		record_client("bedrock_anthropic", "cache_thinking_tool_stream", &bedrock_backend()).await?;
+	let options = bedrock_reasoning_options();
+	let initial_request = bedrock_anthropic_cache_tool_request()?;
+
+	let stream_res = client
+		.exec_chat_stream(BEDROCK_ANTHROPIC_MODEL, initial_request.clone(), Some(&options))
+		.await?;
+	let first = extract_stream_end(stream_res.stream).await?;
+	eprintln!(
+		"[record] Reasoning: {} bytes, signature chunks: {}, tool calls: {:?}, usage: {:?}",
+		first.reasoning_content.as_deref().map(str::len).unwrap_or(0),
+		first.thought_signature_chunks.len(),
+		first.stream_end.captured_tool_calls().map(|calls| calls.len()),
+		first.stream_end.captured_usage,
+	);
+
+	let tool_call = first
+		.stream_end
+		.captured_tool_calls()
+		.and_then(|calls| calls.first().cloned().cloned())
+		.ok_or("recorded response should contain a tool call")?;
+	let continuation_request = initial_request.append_tool_use_from_stream_end(
+		&first.stream_end,
+		ToolResponse::from_tool_call(&tool_call, r#"{"weather": "Sunny", "temperature": "24C"}"#),
+	);
+	let continuation_res = client
+		.exec_chat_stream(BEDROCK_ANTHROPIC_MODEL, continuation_request, Some(&options))
+		.await?;
+	let continuation = extract_stream_end(continuation_res.stream).await?;
+	eprintln!(
+		"[record] Continuation text: {} bytes, stop: {:?}, usage: {:?}",
+		continuation.content.as_deref().map(str::len).unwrap_or(0),
+		continuation.stream_end.captured_stop_reason,
+		continuation.stream_end.captured_usage,
+	);
+
+	server.shutdown().await;
+	Ok(())
+}
+
+/// `thinking.block_binding` with `drop_block`: the replayed thinking is dropped, and
+/// `message_start` reports it in `input_transformations`.
+#[tokio::test]
+#[ignore]
+async fn record_bedrock_anthropic_binding_drop_block_stream() -> TestResult<()> {
+	record_bedrock_anthropic_binding("binding_drop_block_stream", "drop_block").await
+}
+
+/// `thinking.block_binding` with `error`: the second turn fails with a 400 before the stream.
+#[tokio::test]
+#[ignore]
+async fn record_bedrock_anthropic_binding_error_stream() -> TestResult<()> {
+	record_bedrock_anthropic_binding("binding_error_stream", "error").await
+}
+
+/// One non-streamed turn with a JSON-schema `response_format`.
+#[tokio::test]
+#[ignore]
+async fn record_bedrock_anthropic_json_schema_non_stream() -> TestResult<()> {
+	let (client, mut server) = record_client("bedrock_anthropic", "json_schema_non_stream", &bedrock_backend()).await?;
+
+	let res = client
+		.exec_chat(
+			BEDROCK_ANTHROPIC_MODEL,
+			bedrock_anthropic_json_request(),
+			Some(&bedrock_anthropic_json_options()),
+		)
+		.await?;
+	eprintln!(
+		"[record] Text: {:?}, reasoning: {:?}, usage: {:?}",
+		res.first_text(),
+		res.reasoning_content.as_deref().map(str::len),
+		res.usage
+	);
+
+	server.shutdown().await;
+	Ok(())
+}
+
+fn bedrock_anthropic_json_request() -> ChatRequest {
+	ChatRequest::new(vec![
+		ChatMessage::system("Turn the user content into the most probable JSON content."),
+		ChatMessage::user(
+			"| Model          | Maker\n| gpt-4o         | OpenAI\n| gpt-4o-mini    | OpenAI\n| llama-3.1-70B  | Meta\n",
+		),
+	])
+}
+
+fn bedrock_anthropic_json_options() -> ChatOptions {
+	ChatOptions::default().with_response_format(JsonSpec::new(
+		"models",
+		json!({
+			"type": "object",
+			"additionalProperties": false,
+			"properties": {
+				"all_models": {
+					"type": "array",
+					"items": {
+						"type": "object",
+						"additionalProperties": false,
+						"properties": {
+							"maker": { "type": "string" },
+							"model_name": { "type": "string" }
+						},
+						"required": ["maker", "model_name"]
+					}
+				}
+			},
+			"required": ["all_models"]
+		}),
+	))
+}
+
+// endregion: --- Bedrock Anthropic
