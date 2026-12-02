@@ -24,7 +24,7 @@ Also, now [v0.8.0-alpha/rc](https://crates.io/crates/genai/versions) in developm
 
 Supports many models and providers out of the box, including **Ollama** for local execution.
 
-Out-of-the-box providers and adapters: `openai`, `openai_resp`, `anthropic`, `gemini`, `gemini_ix`, `omlx`, `ollama`, `ollama_cloud`, `vertex`, `bedrock_api`, `bedrock_sigv4`, `github_copilot`, `opencode_go`, `groq`, `together`, `fireworks`, `cohere`, `nebius`, `mimo`, `deepseek`, `mistral`, `minimax`, `zai`, `zai_coding`, `bigmodel`, `aliyun`, `qwen_cloud`, `baidu`, `moonshot` (moonshot.cn), `kimi` (moonshot.ai), `aihubmix`, `open_router`, `requesty`, `api_route`, `heabsy`, `runcrate`, `cloudgpu`, `cheapaimodel`, `standardcompute`, `uberllm`, `llmtr`, `morse`, `atlascloud`, `xai`
+Out-of-the-box providers and adapters: `openai`, `openai_resp`, `anthropic`, `gemini`, `gemini_ix`, `omlx`, `ollama`, `ollama_cloud`, `vertex`, `bedrock_api`, `bedrock_sigv4`, `bedrock_anthropic_api`, `bedrock_anthropic_sigv4`, `github_copilot`, `opencode_go`, `groq`, `together`, `fireworks`, `cohere`, `nebius`, `mimo`, `deepseek`, `mistral`, `minimax`, `zai`, `zai_coding`, `bigmodel`, `aliyun`, `qwen_cloud`, `baidu`, `moonshot` (moonshot.cn), `kimi` (moonshot.ai), `aihubmix`, `open_router`, `requesty`, `api_route`, `heabsy`, `runcrate`, `cloudgpu`, `cheapaimodel`, `standardcompute`, `uberllm`, `llmtr`, `morse`, `atlascloud`, `xai`
 
 Common models from OpenAI, Anthropic, and Gemini can be accessed by name, such as `gpt-6-luna`, `claude-...`, or `gemini-...`, and the appropriate adapter will be selected.
 
@@ -133,6 +133,7 @@ You can force a specific adapter by using the `adapter_kind::model_name` syntax.
 - `zai_coding::glm-4.6` (Special namespace for **Zai** coding subscription)
 - `opencode_go::minimax-m2.5` (Forces **OpenCode Go** adapter)
 - `bedrock_api::anthropic.claude-v2` (Forces **AWS Bedrock** adapter)
+- `bedrock_anthropic_api::us.anthropic.claude-opus-5-5` (Forces **AWS Bedrock Anthropic** adapter, native Anthropic Messages via `InvokeModel`; `bedrock_anthropic_sigv4::` for SigV4)
 - `open_router::google/gemini-2.0-flash-001` (Forces **OpenRouter** adapter)
 - `requesty::openai/gpt-4o-mini` (Forces **Requesty** adapter)
 - `api_route::gpt-6.1-sol` or `api_route::claude-fable-5-1` (Forces **API Route** adapter)

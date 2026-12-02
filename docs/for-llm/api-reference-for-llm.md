@@ -32,13 +32,15 @@ genai (crate root / lib.rs)
 - **ProviderConfig**: Provider-level endpoint/auth overrides for adapter-wide operations such as model listing. Since v0.6.0.
 - **Resolvers**: User hooks to customize model mapping, authentication, and service endpoints.
 - **Bound Adapter**: Optional `Client`/`ClientBuilder` adapter constraint. Since v0.6.0. When set, bare model names route through the bound adapter instead of heuristic inference. Explicit mismatched namespaces or mismatched `ModelIden` values return `AdapterKindMismatch`.
-- **AdapterKind**: Supported providers (updated in v0.6.x; custom added in v0.7.0-beta): `openai`, `openai_resp`, `anthropic`, `gemini`, `ollama`, `ollama_cloud`, `vertex`, `bedrock_api`, `bedrock_sigv4`, `github_copilot`, `opencode_go`, `groq`, `together`, `fireworks`,  `cohere`, `nebius`, `mimo`, `deepseek`, `minimax`, `mistral`, `zai`, `zai_coding`, `bigmodel`, `aliyun`, `qwen_cloud`, `baidu`, `moonshot`, `atlascloud`, `aihubmix`, `open_router`, `requesty`, `api_route`, `heabsy`, `runcrate`, `cloudgpu`, `cheapaimodel`, `standardcompute`, `uberllm`, `llmtr`, `morse`, `custom`, `xai`.
+- **AdapterKind**: Supported providers (updated in v0.6.x; custom added in v0.7.0-beta): `openai`, `openai_resp`, `anthropic`, `gemini`, `ollama`, `ollama_cloud`, `vertex`, `bedrock_api`, `bedrock_sigv4`, `bedrock_anthropic_api`, `bedrock_anthropic_sigv4`, `github_copilot`, `opencode_go`, `groq`, `together`, `fireworks`,  `cohere`, `nebius`, `mimo`, `deepseek`, `minimax`, `mistral`, `zai`, `zai_coding`, `bigmodel`, `aliyun`, `qwen_cloud`, `baidu`, `moonshot`, `atlascloud`, `aihubmix`, `open_router`, `requesty`, `api_route`, `heabsy`, `runcrate`, `cloudgpu`, `cheapaimodel`, `standardcompute`, `uberllm`, `llmtr`, `morse`, `custom`, `xai`.
   - `github_copilot` (since v0.6.0) is a GitHub Models gateway with multi-publisher namespaced models such as `github_copilot::openai/gpt-4.1-mini`, `github_copilot::anthropic/claude-sonnet-4-6`, and `github_copilot::google/gemini-2.5-pro`.
   - `ollama_cloud` (since v0.6.0) is the hosted Ollama Cloud service (`ollama.com`). It uses the same native Ollama protocol as the local `ollama` adapter but authenticates with `Authorization: Bearer $OLLAMA_API_KEY`. Use via the `ollama_cloud::model_name` namespace, for example, `ollama_cloud::gemma3:4b`.
   - `vertex` (since v0.6.0) is Google Vertex AI Model Garden routing for Gemini and Anthropic models via the `vertex::` namespace.
   - `opencode_go` (since v0.6.0) is a curated open coding model proxy with dual-protocol routing via the `opencode_go::` namespace. Uses `OPENCODE_GO_API_KEY`.
-  - `bedrock_api` (since v0.6.0) is AWS Bedrock Converse API, authenticated with a simple Bearer token from `BEDROCK_API_KEY`. Use via the `bedrock_api::` namespace.
+  - `bedrock_api` (since v0.6.0) is AWS Bedrock Converse API, authenticated with a simple Bearer token from `BEDROCK_API_KEY`, else `AWS_BEARER_TOKEN_BEDROCK`. Use via the `bedrock_api::` namespace.
   - `bedrock_sigv4` (since v0.6.0) is AWS Bedrock Converse API, authenticated via SigV4 + standard AWS credential chain. The AWS profile is selectable per client via `AuthData`; otherwise `AWS_PROFILE`, else `default`. Requires the `bedrock-sigv4` feature. Use via the `bedrock_sigv4::` namespace.
+  - `bedrock_anthropic_api` is Anthropic Messages on AWS Bedrock (`InvokeModel` / `InvokeModelWithResponseStream`), with the Bearer auth of `bedrock_api`. It sends the Anthropic adapter's native body, so prompt caching, thinking replay, and `extra_body` work as on Anthropic's API; betas go in `extra_body.anthropic_beta: ["…"]`, not a header. Anthropic models only. Use via the `bedrock_anthropic_api::` namespace.
+  - `bedrock_anthropic_sigv4` is the same Messages adapter with the SigV4 auth and `AuthData` profile selection of `bedrock_sigv4`. Requires the `bedrock-sigv4` feature. Use via the `bedrock_anthropic_sigv4::` namespace.
   - `open_router` (since v0.6.0) is OpenRouter OpenAI-compatible gateway. Uses `OPEN_ROUTER_API_KEY`. Use via the `open_router::` namespace.
   - `requesty` (since v0.7.0) is Requesty OpenAI-compatible gateway. Uses `REQUESTY_API_KEY`. Use via the `requesty::` namespace (e.g., `requesty::openai/gpt-4o-mini`).
   - `api_route` is the [API Route](https://www.api-route.com) OpenAI-compatible gateway. Uses `API_ROUTE_API_KEY` and endpoint `https://global.api-route.com/v1/`. Select it explicitly with `api_route::gpt-6.1-sol` or `api_route::claude-fable-5-1`; the upstream model ID is preserved.
@@ -603,7 +605,7 @@ Resolution order is `ModelMapper` -> `AuthResolver` -> adapter default endpoint 
 - **Constructors**: `from_env(env_name)`, `from_single(value)`, `from_multi(data)`.
 - `single_key_value()`: Resolves to a single key string (reads env if `FromEnv`).
 - Adapter-specific semantics:
-  - `bedrock_sigv4`: the value is an AWS profile name (e.g. `dev`), not an API key; the credentials come from the AWS chain.
+  - `bedrock_sigv4`, `bedrock_anthropic_sigv4`: the value is an AWS profile name (e.g. `dev`), not an API key; the credentials come from the AWS chain.
     - Forms: `Key("<profile>")`, `FromEnv("<VAR>")`, or `MultiKeys({ "profile": "<name>" })`.
     - Default: `None` or blank → `AWS_PROFILE`, else `default`; each profile caches its own credentials.
     - Timeout: a credential fetch fails once it outlasts the AWS config's retry budget (attempts, backoff, and per-attempt timeouts; 21.6s by default), like the AWS SDK's identity cache.
@@ -658,9 +660,9 @@ Single-value-per-name HTTP header map.
 
 Enum identifying the AI provider adapter.
 
-Variants (updated in v0.6.0): `openai`, `openai_resp`, `gemini`, `anthropic`, `fireworks`, `together`, `groq`, `aihubmix`, `mimo`, `moonshot`, `nebius`, `xai`, `deepseek`, `zai`, `bigmodel`, `aliyun`, `qwen_cloud`, `baidu`, `cohere`, `ollama`, `ollama_cloud`, `opencode_go`, `vertex`, `github_copilot`, `bedrock_api`, `bedrock_sigv4`, `open_router`, `requesty`, `api_route`, `heabsy`, `runcrate`, `cloudgpu`, `cheapaimodel`, `standardcompute`, `uberllm`, `llmtr`, `morse`.
+Variants (updated in v0.6.0): `openai`, `openai_resp`, `gemini`, `anthropic`, `fireworks`, `together`, `groq`, `aihubmix`, `mimo`, `moonshot`, `nebius`, `xai`, `deepseek`, `zai`, `bigmodel`, `aliyun`, `qwen_cloud`, `baidu`, `cohere`, `ollama`, `ollama_cloud`, `opencode_go`, `vertex`, `github_copilot`, `bedrock_api`, `bedrock_sigv4`, `bedrock_anthropic_api`, `bedrock_anthropic_sigv4`, `open_router`, `requesty`, `api_route`, `heabsy`, `runcrate`, `cloudgpu`, `cheapaimodel`, `standardcompute`, `uberllm`, `llmtr`, `morse`.
 
-  - Namespace matches adapter lowercase name (updated in v0.6.0 with namespaces such as `open_router::`, `bedrock_api::`, `bedrock_sigv4::`, `vertex::`, `github_copilot::`, `opencode_go::`, `baidu::`, `aliyun::`, `moonshot::`, `aihubmix::`, and `ollama_cloud::`).
+  - Namespace matches adapter lowercase name (updated in v0.6.0 with namespaces such as `open_router::`, `bedrock_api::`, `bedrock_sigv4::`, `bedrock_anthropic_api::`, `bedrock_anthropic_sigv4::`, `vertex::`, `github_copilot::`, `opencode_go::`, `baidu::`, `aliyun::`, `moonshot::`, `aihubmix::`, and `ollama_cloud::`).
 
 - `as_str()`: Display name (e.g., `"OpenAI"`, `"xAi"`).
 - `as_lower_str()`: Lowercase name (e.g., `"openai"`, `"xai"`).
@@ -685,7 +687,7 @@ Variants (updated in v0.6.0): `openai`, `openai_resp`, `gemini`, `anthropic`, `f
   - Fallback -> `Ollama`.
 - **Namespacing**: `namespace::model_name` (updated in v0.6.0, for example, `open_router::openai/gpt-4.1`, `together::meta-llama/...`, `nebius::Qwen/...`).
 
-  - Namespace matches adapter lowercase name (updated in v0.6.0 to support `open_router::`, `bedrock_api::`, `bedrock_sigv4::`, `vertex::`, `github_copilot::`, `opencode_go::`, `baidu::`, `aliyun::`, `moonshot::`, `aihubmix::`, and `ollama_cloud::`).
+  - Namespace matches adapter lowercase name (updated in v0.6.0 to support `open_router::`, `bedrock_api::`, `bedrock_sigv4::`, `bedrock_anthropic_api::`, `bedrock_anthropic_sigv4::`, `vertex::`, `github_copilot::`, `opencode_go::`, `baidu::`, `aliyun::`, `moonshot::`, `aihubmix::`, and `ollama_cloud::`).
   - Special: `zai_coding::` namespace maps to `Zai` adapter for subscription endpoint.
 - **Bound Adapter Clients**:
   - Since v0.6.0, `ClientBuilder::with_adapter_kind(adapter_kind)` and `ClientConfig::with_adapter_kind(adapter_kind)` bind a client to one adapter.
@@ -705,6 +707,8 @@ Variants (updated in v0.6.0): `openai`, `openai_resp`, `gemini`, `anthropic`, `f
   - `opencode_go::model_name` targets OpenCode Go (since v0.6.0).
   - `bedrock_api::model_name` targets AWS Bedrock Converse API with Bearer auth (since v0.6.0).
   - `bedrock_sigv4::model_name` targets AWS Bedrock Converse API with SigV4 auth (since v0.6.0).
+  - `bedrock_anthropic_api::model_name` targets Anthropic Messages on AWS Bedrock (`InvokeModel`) with Bearer auth.
+  - `bedrock_anthropic_sigv4::model_name` targets Anthropic Messages on AWS Bedrock (`InvokeModel`) with SigV4 auth.
   - `open_router::model_name` targets OpenRouter OpenAI-compatible gateway (since v0.6.0).
   - `requesty::model_name` targets Requesty OpenAI-compatible gateway (since v0.7.0).
   - `api_route::model_name` targets API Route's OpenAI-compatible Chat Completions API. Use model IDs available to the API key.
