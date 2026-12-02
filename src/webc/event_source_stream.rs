@@ -1,6 +1,6 @@
 use crate::error::{BoxError, Error as GenaiError};
 use crate::webc::StreamRequest as RequestBuilder;
-use crate::webc::{FrameTap, WebStream};
+use crate::webc::{FrameTap, FrameTapSource, WebStream};
 use futures::Stream;
 use std::pin::Pin;
 use std::task::{Context, Poll};
@@ -91,6 +91,16 @@ impl EventSourceStream {
 			content_type: content_type.to_string(),
 			body,
 		}))
+	}
+}
+
+impl FrameTapSource for EventSourceStream {
+	fn with_frame_tap(self, tap: Option<FrameTap>) -> Self {
+		EventSourceStream::with_frame_tap(self, tap)
+	}
+
+	fn frame_tap(&self) -> Option<FrameTap> {
+		EventSourceStream::frame_tap(self)
 	}
 }
 

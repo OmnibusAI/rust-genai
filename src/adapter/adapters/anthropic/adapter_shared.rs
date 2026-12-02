@@ -499,8 +499,9 @@ impl AnthropicAdapter {
 		Ok(WebRequestData { url, headers, payload })
 	}
 
-	/// The Messages API request body, shared with the Vertex AI Anthropic publisher
-	/// (which moves `model` to the URL and adds `anthropic_version`).
+	/// The Messages API request body, shared with hosts that wrap the Messages API
+	/// (Vertex AI's Anthropic publisher and Bedrock), which move `model` to the URL and add
+	/// `anthropic_version`.
 	pub(in crate::adapter::adapters) fn build_anthropic_request_payload(
 		model: &ModelIden,
 		service_type: ServiceType,

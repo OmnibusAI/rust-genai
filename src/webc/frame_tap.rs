@@ -75,6 +75,15 @@ impl FrameTap {
 	}
 }
 
+/// A stream that feeds a [`FrameTap`], so a streamer can stay generic over its event source.
+pub(crate) trait FrameTapSource {
+	/// Sets the frame tap that feeds the user `ChatFrameSink`; `None` when no sink is configured.
+	fn with_frame_tap(self, tap: Option<FrameTap>) -> Self;
+
+	/// Clones the frame tap, for the terminal `on_end` / `on_error` hooks.
+	fn frame_tap(&self) -> Option<FrameTap>;
+}
+
 // region:    --- Tests
 
 #[cfg(test)]

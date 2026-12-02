@@ -4,16 +4,22 @@ use crate::adapter::inter_stream::{InterStreamEnd, InterStreamEvent, InterStream
 use crate::chat::{
 	ChatOptionsSet, CompletionTokensDetails, CustomPart, PromptTokensDetails, StopReason, ToolCall, Usage,
 };
-use crate::webc::{Event, EventSourceStream};
+use crate::error::BoxError;
+use crate::webc::{Event, EventSourceStream, FrameTap, FrameTapSource};
 use crate::{Error, ModelIden, Result};
+use futures::Stream;
 use serde_json::{Map, Value};
 use std::collections::VecDeque;
 use std::pin::Pin;
 use std::task::{Context, Poll};
 use value_ext::JsonValueExt;
 
-pub struct AnthropicStreamer {
-	inner: EventSourceStream,
+/// Maps Anthropic Messages stream events to `InterStreamEvent`s.
+///
+/// Generic over its event source, so hosts that frame the same events differently
+/// (e.g., Bedrock's event stream) can reuse it. Defaults to the SSE `EventSourceStream`.
+pub struct AnthropicStreamer<S = EventSourceStream> {
+	inner: S,
 	options: StreamerOptions,
 
 	// -- Set by the poll_next
@@ -75,8 +81,8 @@ impl ThinkingBlock {
 	}
 }
 
-impl AnthropicStreamer {
-	pub fn new(inner: EventSourceStream, model_iden: ModelIden, options_set: ChatOptionsSet<'_, '_>) -> Self {
+impl<S: FrameTapSource> AnthropicStreamer<S> {
+	pub fn new(inner: S, model_iden: ModelIden, options_set: ChatOptionsSet<'_, '_>) -> Self {
 		let frame_tap = new_frame_tap(&model_iden, &options_set);
 
 		Self {
@@ -92,12 +98,15 @@ impl AnthropicStreamer {
 	}
 
 	/// Clones the frame tap (if any), so `ChatStream` can fire the terminal sink hooks.
-	pub fn frame_tap(&self) -> Option<crate::webc::FrameTap> {
+	pub fn frame_tap(&self) -> Option<FrameTap> {
 		self.inner.frame_tap()
 	}
 }
 
-impl futures::Stream for AnthropicStreamer {
+impl<S> Stream for AnthropicStreamer<S>
+where
+	S: Stream<Item = core::result::Result<Event, BoxError>> + Unpin,
+{
 	type Item = Result<InterStreamEvent>;
 
 	fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
@@ -395,7 +404,7 @@ impl futures::Stream for AnthropicStreamer {
 }
 
 // Support
-impl AnthropicStreamer {
+impl<S> AnthropicStreamer<S> {
 	fn capture_usage(&mut self, message_type: &str, message_data: &str) -> Result<()> {
 		if self.options.capture_usage {
 			let mut data = self.parse_message_data(message_data)?;
@@ -567,71 +576,10 @@ fn merge_usage_snapshot(captured: &mut Option<Usage>, mut usage_value: Value) {
 	}
 }
 
+// region:    --- Tests
+
 #[cfg(test)]
-mod tests {
-	use super::{ThinkingBlock, merge_usage_snapshot};
-	use crate::adapter::inter_stream::InterStreamThoughtBlock;
-	use crate::chat::Usage;
-	use serde_json::json;
+#[path = "streamer_tests.rs"]
+mod tests;
 
-	fn signature(start: &str, deltas: &[&str]) -> Option<String> {
-		let mut block = ThinkingBlock::new(None, Some(start.to_string()));
-		for delta in deltas {
-			block.append_signature_delta(delta);
-		}
-		match block.into_thought_block()? {
-			InterStreamThoughtBlock::Signed { signature, .. } => Some(signature),
-			InterStreamThoughtBlock::Custom(_) => None,
-		}
-	}
-
-	#[test]
-	fn split_signature_deltas_form_one_logical_block_signature() {
-		assert_eq!(
-			signature("", &["signed-", "fragmented"]).as_deref(),
-			Some("signed-fragmented")
-		);
-	}
-
-	#[test]
-	fn start_and_delta_signature_variants_form_one_logical_signature() {
-		// A start-only signature is kept as-is.
-		assert_eq!(signature("start-only", &[]).as_deref(), Some("start-only"));
-		// A non-empty start seeds the buffer and later deltas append to it.
-		assert_eq!(signature("signed-", &["suffix"]).as_deref(), Some("signed-suffix"));
-		// Chunks concatenate verbatim, including when a chunk repeats earlier bytes.
-		// Signatures are opaque base64, so no resend/overlap collapsing is applied.
-		assert_eq!(signature("ab", &["ab"]).as_deref(), Some("abab"));
-		assert_eq!(signature("", &["QUJD", "QUJD"]).as_deref(), Some("QUJDQUJD"));
-	}
-
-	#[test]
-	fn stream_usage_captures_thinking_tokens_as_reasoning_tokens() {
-		let mut usage: Option<Usage> = None;
-		merge_usage_snapshot(&mut usage, json!({"input_tokens": 25, "output_tokens": 1}));
-		merge_usage_snapshot(
-			&mut usage,
-			json!({"output_tokens": 120, "output_tokens_details": {"thinking_tokens": 80}}),
-		);
-
-		let usage = usage.expect("usage");
-		assert_eq!(usage.prompt_tokens, Some(25));
-		assert_eq!(usage.completion_tokens, Some(120));
-		assert_eq!(
-			usage.completion_tokens_details.and_then(|details| details.reasoning_tokens),
-			Some(80)
-		);
-	}
-
-	#[test]
-	fn stream_usage_without_thinking_tokens_has_no_completion_details() {
-		let mut usage: Option<Usage> = None;
-		merge_usage_snapshot(&mut usage, json!({"input_tokens": 25, "output_tokens": 10}));
-		merge_usage_snapshot(
-			&mut usage,
-			json!({"output_tokens": 12, "output_tokens_details": {"thinking_tokens": 0}}),
-		);
-
-		assert!(usage.expect("usage").completion_tokens_details.is_none());
-	}
-}
+// endregion: --- Tests
