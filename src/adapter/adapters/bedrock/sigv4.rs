@@ -6,7 +6,8 @@
 //! [`profile_from_auth`]); `AuthData::None` follows `AWS_PROFILE`, else `default`.
 //!
 //! The cache mirrors the AWS SDK's identity cache: expire `REFRESH_BUFFER` early, fall back to
-//! `DEFAULT_EXPIRATION` when no expiry is reported, and jitter to avoid lockstep.
+//! `DEFAULT_EXPIRATION` when no expiry is reported, jitter to avoid lockstep, and fail a fetch
+//! that outlasts its retries (see [`load_timeout`]).
 //!
 //! Unlike the SDK, concurrent refreshes for the same profile are not deduplicated;
 //! the lock is never held across a fetch, so one profile's slow fetch does not block another.
@@ -17,7 +18,11 @@ use super::shared::{DEFAULT_REGION, region_from_env};
 use crate::Headers;
 use crate::resolver::AuthData;
 use crate::{Error, Result};
+use aws_config::SdkConfig;
+use aws_config::retry::RetryConfig;
+use aws_config::timeout::TimeoutConfig;
 use aws_credential_types::Credentials;
+use aws_credential_types::provider::error::CredentialsError;
 use aws_credential_types::provider::{ProvideCredentials, SharedCredentialsProvider};
 use aws_sigv4::http_request::{SignableBody, SignableRequest, SigningSettings, sign};
 use aws_sigv4::sign::v4;
@@ -41,6 +46,10 @@ const REFRESH_BUFFER: Duration = Duration::from_secs(10);
 /// Mirrors `DEFAULT_EXPIRATION` in the AWS SDK's identity cache.
 const DEFAULT_EXPIRATION: Duration = Duration::from_secs(15 * 60);
 
+/// Floor for the connect timeout in [`load_timeout`].
+/// Mirrors `DEFAULT_CONNECT_TIMEOUT` in the AWS SDK's runtime defaults.
+const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_millis(3_100);
+
 /// AWS profile selector: a named profile, or `None` for the ambient chain.
 type ProfileKey = Option<String>;
 
@@ -58,6 +67,8 @@ pub(super) struct CachedCreds {
 	pub(super) region: String,
 	/// Refreshes these credentials; cache plumbing, not for callers.
 	provider: SharedCredentialsProvider,
+	/// Longest a refresh may take; see [`load_timeout`].
+	load_timeout: Duration,
 	/// Expiration (or default TTL) plus jitter; cache bookkeeping only.
 	deadline: SystemTime,
 }
@@ -80,13 +91,12 @@ pub(super) async fn get_credentials(profile: Option<&str>) -> Result<CachedCreds
 	// Slow path, resolved outside the lock: reuse this profile's provider if one is cached, else
 	// load its config. Re-fetching from that provider is what refreshes temporary credentials
 	// (SSO, AssumeRole, `credential_process`, IMDS).
-	let (provider, region) = match cached_for(&key) {
-		Some(cached) => (cached.provider.clone(), cached.region.clone()),
+	let (provider, region, load_timeout) = match cached_for(&key) {
+		Some(cached) => (cached.provider.clone(), cached.region.clone(), cached.load_timeout),
 		None => load_aws_config(key.as_deref()).await?,
 	};
 
-	let creds = provider
-		.provide_credentials()
+	let creds = fetch_credentials(&provider, load_timeout)
 		.await
 		.map_err(|err| creds_err(key.as_deref(), err))?;
 
@@ -95,10 +105,58 @@ pub(super) async fn get_credentials(profile: Option<&str>) -> Result<CachedCreds
 		creds,
 		region,
 		provider,
+		load_timeout,
 	};
 	store(key, cached.clone());
 
 	Ok(cached)
+}
+
+/// Fetches credentials from `provider`, failing once `timeout` elapses. The chain's providers don't
+/// all bound their own work (`credential_process` has no timeout, and its child process outlives
+/// this one), and a fetch blocks a worker thread (see [`tokio_block_on`]).
+///
+/// There is no `fallback_on_interrupt` step: `SharedCredentialsProvider` doesn't forward it to the
+/// provider it wraps, so it always returns `None`. The SDK's identity cache resolves through the
+/// same wrapper, so it gets `None` too.
+async fn fetch_credentials(
+	provider: &SharedCredentialsProvider,
+	timeout: Duration,
+) -> std::result::Result<Credentials, CredentialsError> {
+	tokio::time::timeout(timeout, provider.provide_credentials())
+		.await
+		.unwrap_or_else(|_elapsed| Err(CredentialsError::provider_timed_out(timeout)))
+}
+
+/// How long a credential fetch may take under `config`: room for every retry attempt plus the
+/// backoff between them, so a timeout never cuts the providers' own retries short. Mirrors the AWS
+/// SDK identity cache's private `pessimistic_load_timeout` (about 21.6s under default config).
+///
+/// `backoff + attempts × max(2 × connect, attempt_timeout)`, where `backoff` sums
+/// `min(initial × 2^i, max_backoff)` over the retries and `connect` is floored at
+/// `DEFAULT_CONNECT_TIMEOUT`; at least one attempt's worth.
+fn load_timeout(config: &SdkConfig) -> Duration {
+	let retry = config.retry_config().cloned().unwrap_or_else(RetryConfig::standard);
+	let timeouts = config.timeout_config().cloned().unwrap_or_else(TimeoutConfig::disabled);
+
+	let attempts = retry.max_attempts();
+	let backoff: Duration = (0..attempts.saturating_sub(1))
+		.map(|i| {
+			retry
+				.initial_backoff()
+				.saturating_mul(2_u32.saturating_pow(i))
+				.min(retry.max_backoff())
+		})
+		.fold(Duration::ZERO, Duration::saturating_add);
+
+	let connect = timeouts
+		.connect_timeout()
+		.unwrap_or(DEFAULT_CONNECT_TIMEOUT)
+		.max(DEFAULT_CONNECT_TIMEOUT);
+	let attempt_timeout = timeouts.operation_attempt_timeout().unwrap_or(Duration::ZERO);
+	let per_attempt = connect.saturating_mul(2).max(attempt_timeout);
+
+	backoff.saturating_add(per_attempt.saturating_mul(attempts)).max(per_attempt)
 }
 
 /// The cached credentials for a profile, if any.
@@ -145,8 +203,8 @@ pub(super) fn profile_from_auth(auth: &AuthData) -> Result<ProfileKey> {
 	Ok(normalize_profile(profile.as_deref()))
 }
 
-/// Loads `aws-config`'s chain for `profile`, returning `(provider, region)`.
-async fn load_aws_config(profile: Option<&str>) -> Result<(SharedCredentialsProvider, String)> {
+/// Loads `aws-config`'s chain for `profile`, returning `(provider, region, load_timeout)`.
+async fn load_aws_config(profile: Option<&str>) -> Result<(SharedCredentialsProvider, String, Duration)> {
 	use aws_config::BehaviorVersion;
 
 	let mut loader = aws_config::defaults(BehaviorVersion::latest());
@@ -165,7 +223,7 @@ async fn load_aws_config(profile: Option<&str>) -> Result<(SharedCredentialsProv
 		.credentials_provider()
 		.ok_or_else(|| aws_err("AWS credentials (no provider found in default chain)"))?;
 
-	Ok((provider, region))
+	Ok((provider, region, load_timeout(&config)))
 }
 
 /// Credential-resolution failure, naming the profile when the caller selected one.
@@ -414,6 +472,69 @@ mod tests {
 
 	// endregion: --- Errors
 
+	// region:    --- Load timeout
+
+	fn config(retry: RetryConfig, timeouts: TimeoutConfig) -> SdkConfig {
+		SdkConfig::builder().retry_config(retry).timeout_config(timeouts).build()
+	}
+
+	/// Cases mirror the AWS SDK's own `pessimistic_load_timeout` tests.
+	#[test]
+	fn load_timeout_matches_the_sdk_default() {
+		// Backoff 1s + 2s, plus 3 attempts × 2 × 3.1s.
+		let expected = Duration::from_millis(21_600);
+		assert_eq!(load_timeout(&SdkConfig::builder().build()), expected);
+		assert_eq!(
+			load_timeout(&config(
+				RetryConfig::standard(),
+				TimeoutConfig::builder().connect_timeout(DEFAULT_CONNECT_TIMEOUT).build()
+			)),
+			expected
+		);
+	}
+
+	#[test]
+	fn load_timeout_grows_with_retry_attempts() {
+		// Backoff 1 + 2 + 4 + 8s, plus 5 attempts × 6.2s.
+		let retry = RetryConfig::standard().with_max_attempts(5);
+		assert_eq!(
+			load_timeout(&config(retry, TimeoutConfig::disabled())),
+			Duration::from_secs(46)
+		);
+	}
+
+	#[test]
+	fn load_timeout_allows_at_least_one_attempt() {
+		let retry = RetryConfig::standard().with_max_attempts(0);
+		assert_eq!(
+			load_timeout(&config(retry, TimeoutConfig::disabled())),
+			Duration::from_millis(6_200)
+		);
+	}
+
+	#[test]
+	fn load_timeout_floors_a_low_connect_timeout() {
+		let timeouts = TimeoutConfig::builder().connect_timeout(Duration::from_millis(100)).build();
+		assert_eq!(
+			load_timeout(&config(RetryConfig::standard(), timeouts)),
+			Duration::from_millis(21_600)
+		);
+	}
+
+	#[test]
+	fn load_timeout_honors_a_longer_attempt_timeout() {
+		// Backoff 3s, plus 3 attempts × 10s.
+		let timeouts = TimeoutConfig::builder()
+			.operation_attempt_timeout(Duration::from_secs(10))
+			.build();
+		assert_eq!(
+			load_timeout(&config(RetryConfig::standard(), timeouts)),
+			Duration::from_secs(33)
+		);
+	}
+
+	// endregion: --- Load timeout
+
 	// region:    --- Cache behavior
 
 	/// Hands out fixed credentials and counts how often it was asked, so a test can tell a cached
@@ -464,6 +585,7 @@ mod tests {
 				creds: Credentials::new(access_key, "secret", None, None, "genai-test"),
 				region: region.to_string(),
 				provider,
+				load_timeout: load_timeout(&SdkConfig::builder().build()),
 				deadline: deadline(None, SystemTime::now(), 0.0),
 			},
 		);
@@ -576,6 +698,51 @@ mod tests {
 
 		release.notify_one();
 		slow.await.expect("task should not panic").expect("slow profile should resolve");
+	}
+
+	/// Never finishes a fetch, standing in for a hung `credential_process` or STS call.
+	#[derive(Debug)]
+	struct HangingProvider;
+
+	impl ProvideCredentials for HangingProvider {
+		fn provide_credentials<'a>(&'a self) -> provider::future::ProvideCredentials<'a>
+		where
+			Self: 'a,
+		{
+			provider::future::ProvideCredentials::new(std::future::pending())
+		}
+	}
+
+	/// The paused clock auto-advances past the load timeout, so this runs instantly.
+	#[tokio::test(start_paused = true)]
+	async fn a_hung_fetch_times_out() {
+		let key = seed_entry(
+			Some("test-hung"),
+			"AKIASTALE",
+			"eu-west-1",
+			SharedCredentialsProvider::new(HangingProvider),
+		);
+		// A budget unlike the default, to show the entry's own timeout is the one applied.
+		let mut cached = cached_for(&key).expect("the entry was just seeded");
+		cached.load_timeout = Duration::from_secs(1);
+		store(key.clone(), cached);
+		expire(&key);
+		let started = tokio::time::Instant::now();
+
+		let Err(err) = get_credentials(Some("test-hung")).await else {
+			panic!("a hung fetch must fail");
+		};
+		assert!(err.to_string().contains("timed out"), "{err}");
+		assert!(err.to_string().contains("profile 'test-hung'"), "{err}");
+
+		let kept = cached_for(&key).expect("a failed refresh keeps the entry");
+		assert_eq!(kept.creds.access_key_id(), "AKIASTALE");
+
+		let elapsed = started.elapsed();
+		assert!(
+			(Duration::from_secs(1)..Duration::from_secs(2)).contains(&elapsed),
+			"the entry's own timeout applies: {elapsed:?}"
+		);
 	}
 
 	// endregion: --- Cache behavior

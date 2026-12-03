@@ -606,6 +606,7 @@ Resolution order is `ModelMapper` -> `AuthResolver` -> adapter default endpoint 
   - `bedrock_sigv4`: the value is an AWS profile name (e.g. `dev`), not an API key; the credentials come from the AWS chain.
     - Forms: `Key("<profile>")`, `FromEnv("<VAR>")`, or `MultiKeys({ "profile": "<name>" })`.
     - Default: `None` or blank → `AWS_PROFILE`, else `default`; each profile caches its own credentials.
+    - Timeout: a credential fetch fails once it outlasts the AWS config's retry budget (attempts, backoff, and per-attempt timeouts; 21.6s by default), like the AWS SDK's identity cache.
 
 ### `AuthResolver`
 
