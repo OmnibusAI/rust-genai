@@ -54,7 +54,7 @@ impl Adapter for BedrockAnthropicSigv4Adapter {
 	) -> Result<WebRequestData> {
 		let ServiceTarget { endpoint, auth, model } = target;
 
-		let cached = resolve_credentials(model.adapter_kind, &auth)?;
+		let cached = resolve_credentials(&model, &auth)?;
 		signed_web_request_data(
 			&model,
 			service_type,
@@ -116,7 +116,7 @@ fn signed_web_request_data(
 	creds: &Credentials,
 	region: &str,
 ) -> Result<WebRequestData> {
-	signed_json_request(model.adapter_kind, creds, region, endpoint, |endpoint| {
+	signed_json_request(model, creds, region, endpoint, |endpoint| {
 		let InvokeRequest { url, payload } =
 			build_invoke_request(model, service_type, endpoint, chat_req, options_set)?;
 		Ok((url, payload))

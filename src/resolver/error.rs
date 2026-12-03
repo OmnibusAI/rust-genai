@@ -15,6 +15,14 @@ pub enum Error {
 	/// The `AuthData` is not a single value.
 	ResolverAuthDataNotSingleValue,
 
+	/// A credential provider (such as the AWS credential chain) could not supply credentials.
+	CredentialsUnavailable {
+		/// What failed, naming the profile when one was selected.
+		cause: String,
+		/// `true` when retrying may succeed without a configuration change (e.g. a provider timeout).
+		transient: bool,
+	},
+
 	/// Custom error message.
 	#[from]
 	Custom(String),

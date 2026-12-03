@@ -609,6 +609,7 @@ Resolution order is `ModelMapper` -> `AuthResolver` -> adapter default endpoint 
     - Forms: `Key("<profile>")`, `FromEnv("<VAR>")`, or `MultiKeys({ "profile": "<name>" })`.
     - Default: `None` or blank → `AWS_PROFILE`, else `default`; each profile caches its own credentials.
     - Timeout: a credential fetch fails once it outlasts the AWS config's retry budget (attempts, backoff, and per-attempt timeouts; 21.6s by default), like the AWS SDK's identity cache.
+    - Failures: credential errors return `Error::Resolver` (`CredentialsUnavailable`, `transient: true` only for a timed-out fetch; `ApiKeyEnvNotFound`; or `Custom`); an unparseable endpoint returns `Error::Resolver`.
 
 ### `AuthResolver`
 
@@ -654,6 +655,7 @@ Single-value-per-name HTTP header map.
 
 - `ApiKeyEnvNotFound { env_name }`: Environment variable not found.
 - `ResolverAuthDataNotSingleValue`: AuthData is not a single value.
+- `CredentialsUnavailable { cause, transient }`: A credential provider (such as the AWS chain) could not supply credentials. `transient` is `true` when a retry may succeed without a configuration change (e.g. a provider timeout).
 - `Custom(String)`: Custom error message. `From<String>`.
 
 ## AdapterKind

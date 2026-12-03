@@ -51,18 +51,12 @@ impl Adapter for BedrockSigv4Adapter {
 	) -> Result<WebRequestData> {
 		let ServiceTarget { endpoint, auth, model } = target;
 
-		let cached = resolve_credentials(model.adapter_kind, &auth)?;
-		signed_json_request(
-			model.adapter_kind,
-			&cached.creds,
-			&cached.region,
-			endpoint,
-			|endpoint| {
-				let payload = build_converse_payload(&model, chat_req, options_set)?;
-				let url = Self::get_service_url(&model, service_type, endpoint)?;
-				Ok((url, payload))
-			},
-		)
+		let cached = resolve_credentials(&model, &auth)?;
+		signed_json_request(&model, &cached.creds, &cached.region, endpoint, |endpoint| {
+			let payload = build_converse_payload(&model, chat_req, options_set)?;
+			let url = Self::get_service_url(&model, service_type, endpoint)?;
+			Ok((url, payload))
+		})
 	}
 
 	fn to_chat_response(
